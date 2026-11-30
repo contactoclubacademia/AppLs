@@ -604,10 +604,18 @@ def render_pagos() -> None:
                                 with m2:
                                     try:
                                         fecha_default = datetime.strptime(str(fecha_comp).split(" ")[0].split("T")[0], "%Y-%m-%d").date()
-                                    except:
+                                        if not (date(2023, 1, 1) <= fecha_default <= date(2035, 12, 31)):
+                                            fecha_default = date.today()
+                                    except Exception:
                                         fecha_default = date.today()
                                         
-                                    fecha_aprob = st.date_input("Fecha de Pago", value=fecha_default, key=f"f_{comp['id']}")
+                                    fecha_aprob = st.date_input(
+                                        "Fecha de Pago",
+                                        value=fecha_default,
+                                        min_value=date(2023, 1, 1),
+                                        max_value=date(2035, 12, 31),
+                                        key=f"f_{comp['id']}"
+                                    )
                                 
                                 if st.form_submit_button("Confirmar y Aprobar Pago", type="primary"):
                                     datos_pago = {

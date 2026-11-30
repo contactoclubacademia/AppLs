@@ -81,6 +81,25 @@ def _fecha_to_fk_tiempo(fecha) -> int:
     return int(str(fecha).replace("-", "").split("T")[0].split(" ")[0])
 
 
+def _asegurar_fk_tiempo(fk_tiempo: int) -> None:
+    """Garantiza que fk_tiempo (YYYYMMDD) exista en dim_tiempo antes de insertar hechos."""
+    try:
+        s = f"{int(fk_tiempo):08d}"
+        dt = date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+        trimestre = (dt.month - 1) // 3 + 1
+        _get_admin_client().table("dim_tiempo").upsert({
+            "id_tiempo": int(fk_tiempo),
+            "fecha": dt.isoformat(),
+            "anio": dt.year,
+            "mes": dt.month,
+            "dia": dt.day,
+            "trimestre": trimestre,
+            "dia_semana": dt.isoweekday()
+        }, on_conflict="id_tiempo").execute()
+    except Exception as e:
+        logger.warning(f"No se pudo asegurar fk_tiempo {fk_tiempo} en dim_tiempo: {e}")
+
+
 # =============================================================================
 # CAPA DE DATOS - JUGADORES (dim_jugador)
 # =============================================================================
@@ -444,6 +463,9 @@ def guardar_pago(pago_data: dict) -> bool:
         idx_mes = MESES.index(mes) + 1
         pago_data["fk_tiempo_periodo"] = int(f"{anio}{idx_mes:02d}01")
         
+        _asegurar_fk_tiempo(pago_data["fk_tiempo_pago"])
+        _asegurar_fk_tiempo(pago_data["fk_tiempo_periodo"])
+        
         get_supabase().table("fact_pagos").insert(pago_data).execute()
         return True
     except Exception as e:
@@ -457,12 +479,14 @@ def actualizar_pago(id: str, datos: dict) -> bool:
         datos = datos.copy()
         if "fecha_pago" in datos:
             datos["fk_tiempo_pago"] = _fecha_to_fk_tiempo(datos.pop("fecha_pago"))
+            _asegurar_fk_tiempo(datos["fk_tiempo_pago"])
             
         if "mes_correspondiente" in datos and "anio_correspondiente" in datos:
             mes = datos.pop("mes_correspondiente")
             anio = datos.pop("anio_correspondiente")
             idx_mes = MESES.index(mes) + 1
             datos["fk_tiempo_periodo"] = int(f"{anio}{idx_mes:02d}01")
+            _asegurar_fk_tiempo(datos["fk_tiempo_periodo"])
             
         datos["actualizado_por"] = st.session_state.user.get("id")
             
@@ -1126,8 +1150,7 @@ def guardar_comprobante_pendiente(datos: dict) -> bool:
     try:
         # Usamos un cliente limpio (service_role) para saltar el RLS,
         # ya que el Apoderado no tiene permisos de DELETE en la política de base de datos.
-        from supabase import create_client
-        admin_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        admin_client = _get_admin_client()
 
         # Eliminar rechazados anteriores para permitir re-envío
         admin_client.table("fact_comprobantes_pendientes").delete()\
@@ -1175,13 +1198,21 @@ def aprobar_comprobante(comprobante_id: str, datos_pago: dict) -> bool:
             return False
         # 2. Marcar el comprobante como aprobado
         user_id = st.session_state.user.get("id")
-        get_supabase().table("fact_comprobantes_pendientes").update({
+        res = get_supabase().table("fact_comprobantes_pendientes").update({
             "estado": "aprobado",
             "revisado_por": user_id,
             "revisado_en": datetime.utcnow().isoformat()
         }).eq("id", comprobante_id).execute()
+        if not res.data:
+            _get_admin_client().table("fact_comprobantes_pendientes").update({
+                "estado": "aprobado",
+                "revisado_por": user_id,
+                "revisado_en": datetime.utcnow().isoformat()
+            }).eq("id", comprobante_id).execute()
         # Limpiar caché
         obtener_comprobantes_pendientes_admin.clear()
+        obtener_pagos.clear()
+        obtener_estado_pagos_mes.clear()
         return True
     except Exception as e:
         logger.error(f"Error al aprobar comprobante: {e}")
@@ -1193,12 +1224,19 @@ def rechazar_comprobante(comprobante_id: str, motivo: str) -> bool:
     """Rechaza un comprobante de pago."""
     try:
         user_id = st.session_state.user.get("id")
-        get_supabase().table("fact_comprobantes_pendientes").update({
+        res = get_supabase().table("fact_comprobantes_pendientes").update({
             "estado": "rechazado",
             "motivo_rechazo": motivo,
             "revisado_por": user_id,
             "revisado_en": datetime.utcnow().isoformat()
         }).eq("id", comprobante_id).execute()
+        if not res.data:
+            _get_admin_client().table("fact_comprobantes_pendientes").update({
+                "estado": "rechazado",
+                "motivo_rechazo": motivo,
+                "revisado_por": user_id,
+                "revisado_en": datetime.utcnow().isoformat()
+            }).eq("id", comprobante_id).execute()
         obtener_comprobantes_pendientes_admin.clear()
         return True
     except Exception as e:
