@@ -502,7 +502,9 @@ def _render_tab_asistencia(jugador: dict) -> None:
     # Tabla de asistencias
     import pandas as pd
     df = pd.DataFrame(asistencias)
-    df["estado_icon"] = df["estado"].map({"Presente": "Presente", "Ausente": "Ausente"})
+    df["estado_icon"] = df["estado"].map(
+        {"Presente": "Presente", "Ausente": "Ausente", "Justificado": "Justificado"}
+    ).fillna(df["estado"])
     df = df.rename(columns={"fecha": "Fecha", "estado_icon": "Estado"})[["Fecha", "Estado"]]
     st.dataframe(df, hide_index=True, use_container_width=True)
 

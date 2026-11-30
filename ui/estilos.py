@@ -300,6 +300,11 @@ def inject_css() -> None:
             transform: translateY(-1px);
             box-shadow: 0 6px 18px rgba(200,16,46,0.35);
         }
+        /* Boton deshabilitado: gris con texto legible (antes quedaba rojo con texto oscuro) */
+        .stButton>button:disabled, .stFormSubmitButton>button:disabled {
+            background: #E2E4E8 !important; color: #6B7280 !important;
+            box-shadow: none; transform: none; cursor: not-allowed;
+        }
 
         /* ==================== INPUTS ==================== */
         .stTextInput>div>div>input,

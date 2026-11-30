@@ -15,6 +15,8 @@ from backend.database import (obtener_jugadores, obtener_categorias, obtener_pag
                       obtener_usuarios, crear_usuario, actualizar_usuario, eliminar_usuario,
                       obtener_apoderados_con_estado, generar_token_registro, construir_link_wsp,
                       purgar_comprobantes_antiguos, destruir_datos_apoderado, destruir_datos_jugador)
+from backend.email_utils import obtener_config_smtp, probar_conexion, enviar_correo
+from backend.database import guardar_config_smtp_db
 
 
 def render_administracion() -> None:
@@ -30,7 +32,7 @@ def render_administracion() -> None:
         st.success(st.session_state.msg_admin)
         del st.session_state.msg_admin
 
-    tab1, tab2, tab3, tab_apoderados, tab_legal = st.tabs(["Dashboard", "Profesores y Cuentas", "Control de Accesos", "Portal Apoderado", "Cumplimiento Legal"])
+    tab1, tab2, tab3, tab_apoderados, tab_legal, tab_correos = st.tabs(["Dashboard", "Profesores y Cuentas", "Control de Accesos", "Portal Apoderado", "Cumplimiento Legal", "Correos Automáticos"])
 
     with tab1:
         st.subheader("Data Warehouse & BI")
@@ -113,8 +115,10 @@ def render_administracion() -> None:
                     return next((u.get("nombre", "Sin Nombre") for u in usuarios if u.get("id") == usr_id), usr_id)
 
                 usr_eliminar = st.selectbox("Seleccionar cuenta a eliminar", ["-- Seleccionar --"] + lista_nombres, format_func=formato_usuario_eliminar)
-                if st.button("Eliminar Cuenta Seleccionada", type="secondary") and usr_eliminar != "-- Seleccionar --":
-                    if eliminar_usuario(usr_eliminar):
+                if st.button("Eliminar Cuenta Seleccionada", type="secondary"):
+                    if usr_eliminar == "-- Seleccionar --":
+                        st.warning("Selecciona una cuenta para eliminar.")
+                    elif eliminar_usuario(usr_eliminar):
                         st.session_state.msg_admin = "Usuario eliminado."
                         obtener_usuarios.clear()
                         st.rerun()
@@ -348,6 +352,119 @@ def render_administracion() -> None:
                                 st.rerun()
                             else:
                                 st.error("Ocurrió un error al intentar destruir los datos.")
+
+    with tab_correos:
+        st.subheader("Correos automáticos (SMTP)")
+        st.write("Configura la cuenta que envía los correos automáticos de la academia.")
+        col_form, col_guia = st.columns([2, 1])
+        with col_form:
+
+            cfg_actual = obtener_config_smtp() or {}
+            if cfg_actual:
+                st.success(
+                    f"Cuenta activa: {cfg_actual['from_email']} ({cfg_actual['host']}:{cfg_actual['port']}) · origen: {cfg_actual['origen']}",
+                    icon=":material/check_circle:",
+                )
+            else:
+                st.info("Aún no hay una cuenta de correo configurada.")
+
+            seguridades = ["STARTTLS", "SSL", "Ninguna"]
+            with st.container(border=True):
+                c_a, c_b = st.columns([2, 1])
+                with c_a:
+                    smtp_host = st.text_input("Servidor SMTP *", value=cfg_actual.get("host", "smtp.gmail.com"), key="smtp_host")
+                with c_b:
+                    smtp_puerto = st.number_input("Puerto *", min_value=1, max_value=65535, value=int(cfg_actual.get("port", 587)), key="smtp_puerto")
+
+                smtp_seg = st.selectbox(
+                    "Seguridad", seguridades,
+                    index=seguridades.index(cfg_actual.get("security", "STARTTLS")) if cfg_actual.get("security") in seguridades else 0,
+                    key="smtp_seg",
+                    help="Gmail: STARTTLS con puerto 587, o SSL con puerto 465.",
+                )
+                c_c, c_d = st.columns(2)
+                with c_c:
+                    smtp_usuario = st.text_input("Usuario (login) *", value=cfg_actual.get("user", ""), placeholder="correo@gmail.com", key="smtp_usuario")
+                with c_d:
+                    smtp_pass = st.text_input(
+                        "Contraseña *", type="password", key="smtp_pass",
+                        placeholder="Dejar vacío para mantener la actual" if cfg_actual else "",
+                        help="En Gmail usa una 'contraseña de aplicación', no la contraseña normal.",
+                    )
+                c_e, c_f = st.columns(2)
+                with c_e:
+                    smtp_rem_nombre = st.text_input("Nombre del remitente", value=cfg_actual.get("from_name") or "Academia La Serena", key="smtp_rem_nombre")
+                with c_f:
+                    smtp_rem_correo = st.text_input("Correo del remitente *", value=cfg_actual.get("from_email", ""), placeholder="correo@gmail.com", key="smtp_rem_correo")
+
+                cfg_form = {
+                    "host": smtp_host.strip(),
+                    "port": int(smtp_puerto),
+                    "security": smtp_seg,
+                    "user": smtp_usuario.strip(),
+                    "password": smtp_pass or cfg_actual.get("password", ""),
+                    "from_name": smtp_rem_nombre.strip(),
+                    "from_email": smtp_rem_correo.strip(),
+                }
+                completo_smtp = all([cfg_form["host"], cfg_form["user"], cfg_form["password"], cfg_form["from_email"]])
+
+                b1, b2 = st.columns(2)
+                with b1:
+                    if st.button("Probar conexión", width="stretch", key="smtp_probar"):
+                        if not completo_smtp:
+                            st.error("Completa los campos obligatorios (*).", icon=":material/error:")
+                        else:
+                            with st.spinner("Conectando al servidor..."):
+                                err = probar_conexion(cfg_form)
+                            if err:
+                                st.error(f"No se pudo conectar: {err}", icon=":material/error:")
+                            else:
+                                st.success("Conexión y autenticación correctas.", icon=":material/check_circle:")
+                with b2:
+                    if st.button("Guardar configuración", type="primary", width="stretch", key="smtp_guardar"):
+                        if not completo_smtp:
+                            st.error("Completa los campos obligatorios (*).", icon=":material/error:")
+                        else:
+                            err = guardar_config_smtp_db(cfg_form)
+                            if err is None:
+                                st.session_state.msg_admin = "Configuración de correo guardada (contraseña cifrada)."
+                                st.rerun()
+                            else:
+                                st.error(f"No se pudo guardar: {err}", icon=":material/error:")
+
+            with st.container(border=True):
+                st.markdown("#### Enviar correo de prueba")
+                st.caption("Usa la cuenta activa (la última guardada).")
+                destino_prueba = st.text_input("Enviar a", placeholder="tucorreo@dominio.cl", key="smtp_destino_prueba")
+                if st.button("Enviar prueba", key="smtp_enviar_prueba"):
+                    if not cfg_actual:
+                        st.error("Primero guarda la configuración.", icon=":material/error:")
+                    elif "@" not in destino_prueba:
+                        st.error("Ingresa un correo de destino válido.", icon=":material/error:")
+                    else:
+                        with st.spinner("Enviando..."):
+                            err = enviar_correo(cfg_actual, destino_prueba.strip(), "Prueba de correo - Academia La Serena",
+                                                "Este es un correo de prueba. La configuración SMTP funciona correctamente.")
+                        if err:
+                            st.error(f"No se pudo enviar: {err}", icon=":material/error:")
+                        else:
+                            st.success(f"Correo de prueba enviado a {destino_prueba}.", icon=":material/check_circle:")
+
+        with col_guia:
+            with st.container(border=True):
+                st.markdown("#### Cómo obtener la contraseña de Gmail")
+                st.markdown(
+                    "1. Entra a la cuenta de Gmail que enviará los correos.\n"
+                    "2. Ve a **Gestionar tu cuenta de Google → Seguridad**.\n"
+                    "3. Activa la **Verificación en dos pasos** (si no está activa, Google no permite el siguiente paso).\n"
+                    "4. Abre [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).\n"
+                    "5. Escribe un nombre, por ejemplo *Academia App*, y pulsa **Crear**.\n"
+                    "6. Google muestra una clave de **16 letras**. Cópiala ahora: no se vuelve a mostrar.\n"
+                    "7. Pégala en el campo **Contraseña** (con o sin espacios).\n"
+                    "8. Pulsa **Probar conexión** y luego **Guardar configuración**."
+                )
+                st.caption("Datos para Gmail: servidor `smtp.gmail.com`, puerto `587`, seguridad `STARTTLS`. Usuario y remitente: el correo completo.")
+                st.warning("No uses la contraseña normal de la cuenta: Gmail la rechaza. Si cambias la contraseña de la cuenta, la clave de aplicación se revoca y hay que crear otra.", icon=":material/warning:")
 
 if __name__ == '__main__':
     import streamlit as st

@@ -57,10 +57,10 @@ def render_pagos() -> None:
 
             c1, c2 = st.columns(2)
             with c1:
-                cat_filtro = st.selectbox("Filtrar por categoria para buscar jugador", ["Todas"] + lista_categorias, key="pago_cat_filtro", format_func=format_cat)
+                cat_filtro = st.selectbox("Filtrar por categoria para buscar jugador", lista_categorias, index=None, placeholder="Todas las categorias", key="pago_cat_filtro", format_func=format_cat)
 
             jugadores_filtrados = jugadores
-            if cat_filtro != "Todas":
+            if cat_filtro is not None:
                 jugadores_filtrados = [j for j in jugadores if j["categoria"] == (cat_filtro["nombre"] if isinstance(cat_filtro, dict) else cat_filtro)]
 
             if not jugadores_filtrados:
@@ -71,11 +71,16 @@ def render_pagos() -> None:
 
             if opciones_jugador:
                 with c2:
-                    jugador_seleccionado_str = st.selectbox("Seleccionar Jugador *", opciones_jugador, key="pago_jugador_sel")
+                    jugador_seleccionado_str = st.selectbox("Seleccionar Jugador *", opciones_jugador, index=None, placeholder="Escribe nombre o RUT...", key="pago_jugador_sel")
 
-                idx_sel = opciones_jugador.index(jugador_seleccionado_str)
-                jugador_sel = jugadores_filtrados[idx_sel]
+                if jugador_seleccionado_str is None:
+                    st.info("Selecciona un jugador para registrar un pago.")
+                    jugador_sel = None
+                else:
+                    idx_sel = opciones_jugador.index(jugador_seleccionado_str)
+                    jugador_sel = jugadores_filtrados[idx_sel]
 
+            if opciones_jugador and jugador_sel is not None:
                 with st.container(border=True):
                     st.subheader(":material/person: Informacion del Jugador")
                     col_a, col_b = st.columns(2)
@@ -86,24 +91,42 @@ def render_pagos() -> None:
                         st.write(f"**Categoria:** {jugador_sel.get('categoria', 'Sin Categoria')}")
                         st.write(f"**Apoderado:** {jugador_sel.get('apoderado_nombre', 'Sin Apoderado')} ({jugador_sel.get('apoderado_telefono', '')})")
 
-                with st.form("form_registrar_pago", clear_on_submit=True):
+                if "pago_form_key" not in st.session_state:
+                    st.session_state.pago_form_key = 0
+                fk = st.session_state.pago_form_key
+
+                with st.container(border=True):
                     col_m1, col_m2 = st.columns(2)
                     with col_m1:
                         mes_actual_idx = datetime.now().month - 1
-                        mes_sel = st.selectbox("Mes Correspondiente *", MESES, index=mes_actual_idx)
+                        mes_sel = st.selectbox("Mes Correspondiente *", MESES, index=mes_actual_idx, key=f"pago_mes_{fk}")
 
-                        anio_sel = st.selectbox("Año Correspondiente *", [datetime.now().year - 1, datetime.now().year, datetime.now().year + 1], index=1)
-                        
+                        anio_sel = st.selectbox("Año Correspondiente *", [datetime.now().year - 1, datetime.now().year, datetime.now().year + 1], index=1, key=f"pago_anio_{fk}")
+
+                        monto_a_pagar = st.number_input(
+                            "Monto a pagar ($) *",
+                            min_value=0, value=30000, step=5000, key=f"pago_a_pagar_{fk}"
+                        )
                         monto = st.number_input(
                             "Monto pagado ($) *",
-                            min_value=0, value=30000, step=5000
+                            min_value=0, value=0, step=5000, key=f"pago_pagado_{fk}"
                         )
                     with col_m2:
-                        fecha_pago = st.date_input("Fecha de pago *", value=date.today())
+                        fecha_pago = st.date_input("Fecha de pago *", value=date.today(), key=f"pago_fecha_{fk}")
                         metodos_pago = ["Efectivo", "Transferencia", "Otro"]
-                        metodo_pago = st.selectbox("Método de pago *", metodos_pago)
+                        metodo_pago = st.selectbox("Método de pago *", metodos_pago, key=f"pago_metodo_{fk}")
 
-                    guardar_btn = st.form_submit_button("REGISTRAR PAGO", width="stretch", type="primary")
+                    saldo = int(monto_a_pagar) - int(monto)
+                    if monto == 0:
+                        st.warning(f"Aún no se ingresa el monto pagado. Pendiente: ${int(monto_a_pagar):,}", icon=":material/info:")
+                    elif saldo > 0:
+                        st.error(f"Debe: ${saldo:,} (pago incompleto)", icon=":material/error:")
+                    elif saldo == 0:
+                        st.success("Pago completo. No debe nada.", icon=":material/check_circle:")
+                    else:
+                        st.info(f"Pagó ${-saldo:,} de más respecto al monto a pagar.", icon=":material/info:")
+
+                    guardar_btn = st.button("REGISTRAR PAGO", width="stretch", type="primary", disabled=monto <= 0, key=f"pago_btn_{fk}")
 
                     if guardar_btn:
                         pago_dict = {
@@ -115,12 +138,14 @@ def render_pagos() -> None:
                             "fecha_pago": fecha_pago.strftime("%Y-%m-%d")
                         }
                         if guardar_pago(pago_dict):
-                            st.session_state.msg_pago_exito = f"Pago de ${monto:,} correspondiente a {mes_sel} para el jugador {jugador_sel['nombre']} registrado correctamente."
+                            estado = "completo" if saldo <= 0 else f"incompleto (debe ${saldo:,})"
+                            st.session_state.msg_pago_exito = f"Pago de ${monto:,} correspondiente a {mes_sel} para el jugador {jugador_sel['nombre']} registrado correctamente ({estado})."
+                            st.session_state.pago_form_key += 1
                             obtener_pagos.clear()
                             st.rerun()
                         else:
                             st.error("Ocurrio un error al registrar el pago.", icon=":material/error:")
-            else:
+            elif not opciones_jugador:
                 st.info("No hay jugadores elegibles para registro de pagos en este filtro.")
 
     with tab_historial:

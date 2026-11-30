@@ -91,6 +91,7 @@ def _route(seleccion: str) -> None:
 
 def render_sidebar() -> str:
     """Renderiza el menu lateral segun el rol del usuario. Retorna la opcion elegida."""
+    from pages.login import _logo_data_uri
     rol = st.session_state.user["rol"]
 
     with st.sidebar:
@@ -99,6 +100,7 @@ def render_sidebar() -> str:
         st.markdown(
             f"""
             <div class="sidebar-header">
+                <img src="{_logo_data_uri()}" alt="Logo" style="width:72px;height:auto;display:block;margin:0 auto 10px auto;">
                 <div class="sidebar-brand">Academia La Serena</div>
                 <div class="sidebar-user">{nombre_sidebar}</div>
                 <div class="sidebar-role">{rol_sidebar}</div>
@@ -184,7 +186,7 @@ def main() -> None:
     # PRIMERA instruccion de Streamlit: set_page_config con sidebar EXPANDIDO
     st.set_page_config(
         page_title="Academia La Serena - Sistema de Gestion",
-        page_icon=":material/stadium:",
+        page_icon="assets/favicon.png",
         layout="wide",
         initial_sidebar_state="expanded",
     )
@@ -213,11 +215,6 @@ def main() -> None:
             """
             <style>
                 [data-testid="stSidebar"] { display: none !important; }
-                div.block-container {
-                    max-width: 440px !important;
-                    padding-top: 0 !important;
-                    padding-bottom: 0 !important;
-                }
                 div.block-container h1 { margin-top: 0 !important; }
             </style>
             """,

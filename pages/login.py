@@ -2,12 +2,16 @@
 =============================================================================
  MODULO: LOGIN / AUTENTICACION
 =============================================================================
-Pantalla de login de pantalla completa.
-Estrategia CSS: el bloque contenedor de Streamlit (block-container) es la
-tarjeta blanca; el fondo rojo con pinceladas SVG se aplica al .stApp.
+Pantalla de login de pantalla completa con tarjeta dividida.
+Estrategia CSS: .stApp usa la imagen de fondo del estadio; un stHorizontalBlock
+centrado forma la tarjeta dividida (panel de marca oscuro + formulario blanco).
 No se usa position:fixed para envolver widgets de Streamlit (incompatible).
 =============================================================================
 """
+
+import base64
+import functools
+from pathlib import Path
 
 import streamlit as st
 from datetime import datetime, timedelta
@@ -22,73 +26,129 @@ _LOGIN_CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Poppins:ital,wght@0,400;0,500;0,600;0,700;0,800;0,900;1,400&display=swap');
 
-/* ── Tipografía global en login ── */
-html, body, [class*="css"], .stApp * {
+/* ── Tipografía global en login (sin pisar iconos Material) ── */
+html, body, [class*="css"], .stApp :not([data-testid="stIconMaterial"]):not(.material-symbols-rounded) {
     font-family: 'Poppins', sans-serif !important;
 }
 
-/* ── Fondo rojo de pantalla completa con pinceladas SVG ── */
+/* ── Fondo de pantalla completa con foto del estadio ── */
 .stApp {
-    min-height: 100vh;
-    background:
-        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1200' height='900' viewBox='0 0 1200 900'%3E%3Cpath d='M-50 200 Q200 130 420 240 Q640 350 860 180 Q1080 10 1280 140' stroke='%23000000' stroke-width='90' fill='none' stroke-linecap='round' opacity='0.22'/%3E%3Cpath d='M-80 420 Q250 340 500 460 Q750 580 1000 400 Q1150 290 1280 370' stroke='%23000000' stroke-width='55' fill='none' stroke-linecap='round' opacity='0.13'/%3E%3Cpath d='M800 -60 Q780 220 840 440 Q900 660 790 860 Q700 980 760 1000' stroke='%23FFFFFF' stroke-width='65' fill='none' stroke-linecap='round' opacity='0.07'/%3E%3Cpath d='M920 -20 Q900 160 940 340 Q980 520 920 700' stroke='%23FFFFFF' stroke-width='35' fill='none' stroke-linecap='round' opacity='0.05'/%3E%3Cpath d='M-60 700 Q220 620 440 730 Q660 840 900 700 Q1080 590 1280 680' stroke='%23000000' stroke-width='75' fill='none' stroke-linecap='round' opacity='0.18'/%3E%3Cpath d='M-30 860 Q300 790 550 870 Q800 950 1100 820 Q1200 780 1280 810' stroke='%23FFFFFF' stroke-width='42' fill='none' stroke-linecap='round' opacity='0.05'/%3E%3Cpath d='M100 -40 Q130 100 80 260 Q30 420 120 560' stroke='%23000000' stroke-width='50' fill='none' stroke-linecap='round' opacity='0.1'/%3E%3C/svg%3E")
-        center center / cover no-repeat,
-        radial-gradient(ellipse at 15% 45%, #7A0015 0%, transparent 55%),
-        radial-gradient(ellipse at 85% 15%, #D41030 0%, transparent 50%),
-        linear-gradient(145deg, #8B0000 0%, #C8102E 45%, #960018 100%) !important;
+    min-height: 100vh !important;
+    background-color: #0B0F12 !important;
+    background-image:
+        radial-gradient(ellipse at center, rgba(0, 0, 0, 0.08) 0%, rgba(0, 0, 0, 0.42) 100%),
+        linear-gradient(180deg, rgba(0, 0, 0, 0.24) 0%, rgba(0, 0, 0, 0.10) 50%, rgba(0, 0, 0, 0.28) 100%),
+        url("__LOGIN_BG_URI__") !important;
+    background-position: center center !important;
+    background-size: cover !important;
+    background-repeat: no-repeat !important;
     background-attachment: fixed !important;
 }
 
-/* ── Ocultar chrome de Streamlit ── */
-[data-testid="stHeader"]       { display: none !important; }
+/* ── Ocultar chrome y botón de sidebar de Streamlit ── */
+[data-testid="stHeader"],
+[data-testid="stExpandSidebarButton"],
+[data-testid="stSidebarCollapseButton"],
+[data-testid="stSidebarCollapsedControl"],
+[data-testid="collapsedControl"] {
+    display: none !important;
+}
 #MainMenu                       { visibility: hidden !important; }
 footer                          { visibility: hidden !important; }
 [data-testid="stToolbar"]       { visibility: hidden !important; height: 0 !important; }
 [data-testid="stDecoration"]    { display: none !important; }
 
-/* ── El block-container SE CONVIERTE en la tarjeta blanca ── */
-div.block-container {
-    max-width: 440px !important;
-    width: 440px !important;
-    margin-top: 60px !important;
-    margin-bottom: 80px !important;
-    margin-left: auto !important;
-    margin-right: auto !important;
-    padding: 42px 44px 40px 44px !important;
-    background: rgba(255, 255, 255, 0.97) !important;
-    border-radius: 22px !important;
-    box-shadow:
-        0 30px 70px rgba(0, 0, 0, 0.5),
-        0 0 0 1px rgba(255,255,255,0.12) !important;
-    backdrop-filter: blur(10px) !important;
-    animation: cardIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) both !important;
+/* ── Lienzo: centrado vertical y horizontal en desktop ── */
+[data-testid="stMain"] {
+    min-height: 100vh !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+}
+div.block-container,
+[data-testid="stMainBlockContainer"] {
+    max-width: 890px !important;
+    width: 92vw !important;
+    margin: 0 auto !important;
+    padding: 2rem 0 !important;
     position: relative;
     z-index: 10;
 }
-
+div.block-container [data-testid="stHorizontalBlock"] {
+    gap: 0 !important;
+    align-items: stretch !important;
+    border-radius: 22px !important;
+    overflow: hidden !important;
+    background: #FFFFFF !important;
+    box-shadow: 0 32px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255,255,255,0.12) !important;
+    animation: cardIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) both !important;
+}
+div.block-container [data-testid="stColumn"] {
+    display: flex !important;
+    flex-direction: column !important;
+    padding: 0 !important;
+}
+div.block-container [data-testid="stColumn"] > div {
+    flex: 1 1 auto !important;
+    display: flex !important;
+    flex-direction: column !important;
+}
 @keyframes cardIn {
-    from { opacity: 0; transform: translateY(28px) scale(0.96); }
+    from { opacity: 0; transform: translateY(28px) scale(0.97); }
     to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* ── Logo: círculo rojo centrado ── */
-.login-logo-wrap {
-    display: flex;
-    justify-content: center;
-    margin-bottom: 18px;
+/* ── Panel de marca (izquierda) ── */
+.st-key-login_brand {
+    flex: 1 1 auto !important;
+    height: 100% !important;
+    background:
+        radial-gradient(circle at 50% 35%, rgba(200,16,46,0.24) 0%, transparent 60%),
+        linear-gradient(160deg, #1A1A1E 0%, #0E0E11 100%) !important;
+    min-height: 510px;
+    padding: 44px 36px !important;
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
 }
-.login-logo-ring {
-    width: 86px;
-    height: 86px;
-    border-radius: 50%;
-    background: linear-gradient(135deg, #C8102E 0%, #8B0000 100%);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    box-shadow: 0 8px 28px rgba(200, 16, 46, 0.5);
-    font-size: 40px;
-    line-height: 1;
-    border: 3px solid rgba(255,255,255,0.2);
+.login-brand-logo {
+    width: 158px; max-width: 68%; height: auto;
+    filter: drop-shadow(0 10px 26px rgba(0,0,0,0.65));
+    margin: 0 auto 22px auto; display: block;
+}
+.login-brand-name {
+    color: #FFFFFF !important; text-align: center !important;
+    font-size: 21px !important; font-weight: 800 !important;
+    letter-spacing: 1.2px !important; text-transform: uppercase !important;
+    line-height: 1.25 !important; margin: 0 !important;
+}
+.login-brand-rule {
+    width: 38px; height: 2.5px; border-radius: 2px; margin: 14px auto;
+    background: linear-gradient(90deg, #C8102E, #FF4D6D);
+}
+.login-brand-tag {
+    color: rgba(255,255,255,0.64) !important; text-align: center !important;
+    font-size: 12.5px !important; font-weight: 400 !important; line-height: 1.55 !important; margin: 0 !important;
+}
+.login-brand-since {
+    color: rgba(255,255,255,0.38) !important; text-align: center !important;
+    font-size: 10.5px !important; letter-spacing: 2px; text-transform: uppercase; margin-top: 28px !important;
+}
+
+/* ── Panel de formulario (derecha) ── */
+.st-key-login_form {
+    flex: 1 1 auto !important;
+    height: 100% !important;
+    background: #FFFFFF !important;
+    min-height: 510px;
+    padding: 44px 40px 36px 40px !important;
+    display: flex; flex-direction: column; justify-content: center;
+}
+.login-form-title {
+    font-size: 25px !important; font-weight: 800 !important; color: #1A1A1A !important;
+    margin: 0 0 4px 0 !important; text-align: left !important;
+}
+.login-form-sub {
+    font-size: 13px !important; color: #6B7280 !important; font-weight: 400 !important;
+    margin: 0 0 24px 0 !important; text-align: left !important;
 }
 
 /* ── Tipografía del encabezado ── */
@@ -186,29 +246,44 @@ div.block-container .stTextInput > div > div > div > button {
 
 
 /* ── Botón Terciario (Enlace de texto) ── */
-div.block-container button[kind="tertiary"] {
+div.block-container button[kind="tertiary"],
+div.block-container [data-testid="stBaseButton-tertiary"] {
     background: transparent !important;
     border: none !important;
-    padding: 0 !important;
+    padding: 4px 0 !important;
     height: auto !important;
     color: #6B7280 !important;
     box-shadow: none !important;
     min-height: 0 !important;
     text-transform: none !important;
     letter-spacing: normal !important;
-    font-size: 13px !important;
+    font-size: 12.5px !important;
     font-weight: 500 !important;
     text-decoration: none !important;
     justify-content: center !important;
-    margin-top: 5px !important;
+    margin-top: 8px !important;
 }
-div.block-container button[kind="tertiary"]:hover {
+div.block-container button[kind="tertiary"]:hover,
+div.block-container [data-testid="stBaseButton-tertiary"]:hover {
     color: #C8102E !important;
     background: transparent !important;
     text-decoration: underline !important;
 }
-div.block-container button[kind="tertiary"]:active {
+div.block-container button[kind="tertiary"]:active,
+div.block-container [data-testid="stBaseButton-tertiary"]:active {
     color: #8B0000 !important;
+}
+div.block-container button[kind="tertiary"] p,
+div.block-container [data-testid="stBaseButton-tertiary"] p {
+    font-size: 12.5px !important;
+    font-weight: 500 !important;
+    line-height: 1.4 !important;
+}
+@media (min-width: 400px) {
+    div.block-container button[kind="tertiary"] p,
+    div.block-container [data-testid="stBaseButton-tertiary"] p {
+        white-space: nowrap !important;
+    }
 }
 
 /* ── Botón de submit ── */
@@ -317,19 +392,43 @@ div.block-container [data-testid="stExpander"] details summary p {
     color: #6B7280 !important;
 }
 
-/* ── Responsive móvil ── */
-@media (max-width: 520px) {
-    div.block-container {
-        width: 92vw !important;
-        max-width: 92vw !important;
-        padding: 28px 24px 32px 24px !important;
-        margin-top: 30px !important;
-    }
-    .login-academy-name { font-size: 18px !important; }
+/* ── Responsive móvil: las columnas se apilan ── */
+@media (max-width: 760px) {
+    [data-testid="stMain"] { display: block !important; min-height: auto !important; }
+    div.block-container,
+    [data-testid="stMainBlockContainer"] { padding: 16px 0 24px 0 !important; }
+    .st-key-login_brand { min-height: auto; padding: 24px 20px !important; border-bottom: 3px solid #C8102E; }
+    .login-brand-logo { width: 100px; margin-bottom: 12px; }
+    .login-brand-name { font-size: 17px !important; }
+    .login-brand-rule { margin: 10px auto; }
+    .login-brand-since { margin-top: 12px !important; }
+    .st-key-login_form { min-height: auto; padding: 24px 22px 24px 22px !important; }
+    .login-form-title { font-size: 22px !important; }
+    .login-form-sub { margin-bottom: 18px !important; }
 }
 </style>
 """
 _FOOTER_HTML = ""
+
+
+@functools.lru_cache(maxsize=4)
+def _asset_data_uri(filename: str, mime: str) -> str:
+    """Lee un archivo en assets/ y lo devuelve como data URI base64."""
+    ruta = Path(__file__).resolve().parent.parent / "assets" / filename
+    try:
+        return f"data:{mime};base64," + base64.b64encode(ruta.read_bytes()).decode()
+    except OSError:
+        return ""
+
+
+def _logo_data_uri() -> str:
+    """Logo oficial (assets/logo.png, fondo transparente) embebido como data URI."""
+    return _asset_data_uri("logo.png", "image/png")
+
+
+def _fondo_data_uri() -> str:
+    """Fondo oficial del login (assets/fondo_login.jpg) embebido como data URI."""
+    return _asset_data_uri("fondo_login.jpg", "image/jpeg")
 
 
 # ---------------------------------------------------------------------------
@@ -345,133 +444,130 @@ def obtener_registro_bloqueos():
 # RENDER PRINCIPAL
 # ---------------------------------------------------------------------------
 def render_login() -> None:
-    """Pantalla de login de pantalla completa. El block-container es la tarjeta."""
+    """Pantalla de login de pantalla completa. El block-container centra la tarjeta."""
 
     bloqueos = obtener_registro_bloqueos()
 
-    # 1) Inyectar CSS
-    st.markdown(_LOGIN_CSS, unsafe_allow_html=True)
+    # 1) Inyectar CSS con la imagen de fondo embebida
+    st.markdown(_LOGIN_CSS.replace("__LOGIN_BG_URI__", _fondo_data_uri()), unsafe_allow_html=True)
 
-    # 2) Logo + encabezado
-    st.markdown(
-        """
-        <div class="login-logo-wrap">
-            <div class="login-logo-ring">
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
-                     width="46" height="46" fill="white" aria-hidden="true">
-                    <!-- Escudo deportivo -->
-                    <path d="M12 1 L3 5 L3 11 C3 16.55 6.84 21.74 12 23
-                             C17.16 21.74 21 16.55 21 11 L21 5 Z"/>
-                </svg>
-            </div>
-        </div>
-        <p class="login-academy-name">Academia Deportiva<br>La Serena</p>
-        <p class="login-subtitle-text">Ingreso al Portal de Gesti&#243;n</p>
-        <div class="login-divider"></div>
-        """,
-        unsafe_allow_html=True,
-    )
+    # 2) Layout dividido: panel de marca (izquierda) + formulario (derecha)
+    col_brand, col_form = st.columns(2, gap="small")
 
-    # Mensaje de éxito si viene de registro o recuperación
-    if st.session_state.pop("registro_exitoso", False):
-        st.success("¡Cuenta creada exitosamente! Ingresa con tu nueva contraseña.", icon=":material/check_circle:")
-    if st.session_state.pop("recuperacion_exitosa", False):
-        st.success("¡Contraseña actualizada! Ya puedes iniciar sesión con tu nueva clave.", icon=":material/check_circle:")
+    with col_brand:
+        with st.container(key="login_brand"):
+            st.markdown(
+                f'''
+                <img class="login-brand-logo" src="{_logo_data_uri()}" alt="Logo Academia Deportiva La Serena">
+                <p class="login-brand-name">Academia Deportiva<br>La Serena</p>
+                <div class="login-brand-rule"></div>
+                <p class="login-brand-tag">Portal de gesti&#243;n de jugadores,<br>asistencia y pagos</p>
+                <p class="login-brand-since">Desde 1987 &middot; Chile</p>
+                ''',
+                unsafe_allow_html=True,
+            )
 
-    # 3) Flujo de Estado: 0=Login, 1=Pedir Correo, 2=Pedir OTP
-    if "recuperacion_fase" not in st.session_state:
-        st.session_state.recuperacion_fase = 0
+    with col_form:
+      with st.container(key="login_form"):
+        st.markdown(
+            '''
+            <p class="login-form-title">Bienvenido</p>
+            <p class="login-form-sub">Ingresa con tu cuenta para continuar.</p>
+            ''',
+            unsafe_allow_html=True,
+        )
 
-    if st.session_state.recuperacion_fase == 0:
-        # --- FORMULARIO DE LOGIN NORMAL ---
-        with st.form("form_login", clear_on_submit=False):
-            email = st.text_input("Correo Electrónico", placeholder="tucorreo@ejemplo.com", key="login_email")
-            password = st.text_input("Contraseña", type="password", placeholder="••••••••", key="login_password")
-            enviado = st.form_submit_button("INICIAR SESIÓN", use_container_width=True)
+        # Mensaje de éxito si viene de registro o recuperación
+        if st.session_state.pop("registro_exitoso", False):
+            st.success("¡Cuenta creada exitosamente! Ingresa con tu nueva contraseña.", icon=":material/check_circle:")
+        if st.session_state.pop("recuperacion_exitosa", False):
+            st.success("¡Contraseña actualizada! Ya puedes iniciar sesión con tu nueva clave.", icon=":material/check_circle:")
+
+        # 3) Flujo de Estado: 0=Login, 1=Pedir Correo, 2=Pedir OTP
+        if "recuperacion_fase" not in st.session_state:
+            st.session_state.recuperacion_fase = 0
+
+        if st.session_state.recuperacion_fase == 0:
+            # --- FORMULARIO DE LOGIN NORMAL ---
+            with st.form("form_login", clear_on_submit=False):
+                email = st.text_input("Correo Electrónico", placeholder="tucorreo@ejemplo.com", key="login_email")
+                password = st.text_input("Contraseña", type="password", placeholder="••••••••", key="login_password")
+                enviado = st.form_submit_button("INICIAR SESIÓN", use_container_width=True)
             
-            if enviado:
-                email_limpio = email.strip().lower()
-                if not email_limpio:
-                    st.warning("Ingresa tu correo electrónico para continuar.")
-                else:
-                    if email_limpio not in bloqueos:
-                        bloqueos[email_limpio] = {"intentos": 0, "bloqueado_hasta": None, "ultimo_intento": None}
-                    
-                    estado = bloqueos[email_limpio]
-                    ahora = datetime.now()
-                    
-                    if estado["intentos"] > 0 and estado.get("ultimo_intento") and not estado["bloqueado_hasta"]:
-                        if (ahora - estado["ultimo_intento"]).total_seconds() > 600:
-                            estado["intentos"] = 0
-                            estado["ultimo_intento"] = None
-                            
-                    if estado["bloqueado_hasta"] and ahora < estado["bloqueado_hasta"]:
-                        restante = int((estado["bloqueado_hasta"] - ahora).total_seconds())
-                        st.error(f"Acceso bloqueado. Intenta de nuevo en {restante // 60}m {restante % 60}s.")
+                if enviado:
+                    email_limpio = email.strip().lower()
+                    if not email_limpio:
+                        st.warning("Ingresa tu correo electrónico para continuar.")
                     else:
-                        if estado["bloqueado_hasta"] and ahora >= estado["bloqueado_hasta"]:
-                            estado["intentos"] = 0
-                            estado["bloqueado_hasta"] = None
-                            estado["ultimo_intento"] = None
+                        if email_limpio not in bloqueos:
+                            bloqueos[email_limpio] = {"intentos": 0, "bloqueado_hasta": None, "ultimo_intento": None}
+                    
+                        estado = bloqueos[email_limpio]
+                        ahora = datetime.now()
+                    
+                        if estado["intentos"] > 0 and estado.get("ultimo_intento") and not estado["bloqueado_hasta"]:
+                            if (ahora - estado["ultimo_intento"]).total_seconds() > 600:
+                                estado["intentos"] = 0
+                                estado["ultimo_intento"] = None
                             
-                        if not password:
-                            st.warning("Ingresa tu contraseña para continuar.")
+                        if estado["bloqueado_hasta"] and ahora < estado["bloqueado_hasta"]:
+                            restante = int((estado["bloqueado_hasta"] - ahora).total_seconds())
+                            st.error(f"Acceso bloqueado. Intenta de nuevo en {restante // 60}m {restante % 60}s.")
                         else:
-                            from backend.database import obtener_jugadores_de_apoderado
-                            usuario = autenticar_usuario(email_limpio, password)
-                            if usuario:
-                                # Verificar si el apoderado quedó inactivo (sin jugadores activos)
-                                if usuario.get("rol") == "Apoderado":
-                                    jugadores_activos = obtener_jugadores_de_apoderado(usuario["apoderado_id"])
-                                    if not jugadores_activos:
-                                        st.error("Tu cuenta está desactivada porque no tienes jugadores activos en la academia.")
-                                        return  # Detenemos la ejecución sin iniciar sesión
-                                
+                            if estado["bloqueado_hasta"] and ahora >= estado["bloqueado_hasta"]:
                                 estado["intentos"] = 0
                                 estado["bloqueado_hasta"] = None
                                 estado["ultimo_intento"] = None
-                                st.session_state.authenticated = True
-                                st.session_state.user = usuario
-                                st.rerun()
+                            
+                            if not password:
+                                st.warning("Ingresa tu contraseña para continuar.")
                             else:
-                                estado["intentos"] += 1
-                                estado["ultimo_intento"] = ahora
-                                intentos_restantes = 5 - estado["intentos"]
-                                if intentos_restantes <= 0:
-                                    estado["bloqueado_hasta"] = ahora + timedelta(minutes=5)
-                                    st.error("Demasiados intentos fallidos. Cuenta bloqueada por 5 minutos.")
+                                from backend.database import obtener_jugadores_de_apoderado
+                                usuario = autenticar_usuario(email_limpio, password)
+                                if usuario:
+                                    # Verificar si el apoderado quedó inactivo (sin jugadores activos)
+                                    if usuario.get("rol") == "Apoderado":
+                                        jugadores_activos = obtener_jugadores_de_apoderado(usuario["apoderado_id"])
+                                        if not jugadores_activos:
+                                            st.error("Tu cuenta está desactivada porque no tienes jugadores activos en la academia.")
+                                            return  # Detenemos la ejecución sin iniciar sesión
+                                
+                                    estado["intentos"] = 0
+                                    estado["bloqueado_hasta"] = None
+                                    estado["ultimo_intento"] = None
+                                    st.session_state.authenticated = True
+                                    st.session_state.user = usuario
+                                    st.rerun()
                                 else:
-                                    plural = "s" if intentos_restantes != 1 else ""
-                                    st.error(f"Correo o contraseña incorrectos. ({intentos_restantes} intento{plural} restante{plural}).")
+                                    estado["intentos"] += 1
+                                    estado["ultimo_intento"] = ahora
+                                    intentos_restantes = 5 - estado["intentos"]
+                                    if intentos_restantes <= 0:
+                                        estado["bloqueado_hasta"] = ahora + timedelta(minutes=5)
+                                        st.error("Demasiados intentos fallidos. Cuenta bloqueada por 5 minutos.")
+                                    else:
+                                        plural = "s" if intentos_restantes != 1 else ""
+                                        st.error(f"Correo o contraseña incorrectos. ({intentos_restantes} intento{plural} restante{plural}).")
         
-        # Botón para ir a recuperar contraseña
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("¿Problemas para ingresar? Restablecer contraseña", type="tertiary", use_container_width=True):
-            st.session_state.recuperacion_fase = 1
-            st.rerun()
+            # Botón para ir a recuperar contraseña
+            if st.button("¿Problemas para ingresar? Restablecer contraseña", type="tertiary", use_container_width=True):
+                st.session_state.recuperacion_fase = 1
+                st.rerun()
             
-    elif st.session_state.recuperacion_fase == 1:
-        # --- FASE 1: CONTACTAR ADMIN ---
-        st.markdown("<h4 style='text-align:center; color:#C8102E; margin-bottom:5px;'>Recuperar Contraseña</h4>", unsafe_allow_html=True)
-        st.markdown(
-            "<p style='font-size:13px; color:#4B5563; text-align:center;'>"
-            "Por motivos de seguridad, para restablecer tu contraseña debes "
-            "comunicarte directamente con la administración de la academia. Ellos te asignarán una nueva clave provisional de inmediato.</p>", 
-            unsafe_allow_html=True
-        )
+        elif st.session_state.recuperacion_fase == 1:
+            # --- FASE 1: CONTACTAR ADMIN ---
+            st.markdown("<h4 style='text-align:center; color:#C8102E; margin-bottom:5px;'>Recuperar Contraseña</h4>", unsafe_allow_html=True)
+            st.markdown(
+                "<p style='font-size:13px; color:#4B5563; text-align:center;'>"
+                "Por motivos de seguridad, para restablecer tu contraseña debes "
+                "comunicarte directamente con la administración de la academia. Ellos te asignarán una nueva clave provisional de inmediato.</p>", 
+                unsafe_allow_html=True
+            )
         
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("Volver al inicio", type="primary", use_container_width=True):
-            st.session_state.recuperacion_fase = 0
-            st.rerun()
-
-    # 4) Pie de tarjeta original
-    st.markdown(
-        """
-        <p class="login-founded" style="margin-top: 30px;">Fundada el 21 de Agosto de 1987 · Chile</p>
-        """,
-        unsafe_allow_html=True,
-    )
+            st.markdown("<br>", unsafe_allow_html=True)
+            if st.button("Volver al inicio", type="primary", use_container_width=True):
+                st.session_state.recuperacion_fase = 0
+                st.rerun()
 
 
 if __name__ == "__main__":

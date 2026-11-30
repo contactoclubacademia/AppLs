@@ -328,28 +328,67 @@ def obtener_asistencia(fecha: date, categoria_id: str) -> list:
         st.error("No se pudo cargar la asistencia. Intenta de nuevo.")
         return []
 
+@st.cache_data(ttl=120)
+def asistencia_soporta_extendido() -> bool:
+    """Verifica si la BD tiene aplicada la migración de observacion / Justificado."""
+    try:
+        get_supabase().table("fact_asistencia").select("observacion").limit(1).execute()
+        return True
+    except Exception:
+        return False
+
+
 def guardar_asistencia(fecha: date, categoria_id: str, registros: list) -> bool:
     if not registros:
         return True
     try:
         fk_tiempo = _fecha_to_fk_tiempo(fecha)
         current_user_id = st.session_state.user.get("id")
-        
-        data_to_upsert = [
-            {
+        soporta_ext = asistencia_soporta_extendido()
+        usa_ext = any(
+            reg.get("estado") == "Justificado" or bool((reg.get("observacion") or "").strip())
+            for reg in registros
+        )
+
+        if usa_ext and not soporta_ext:
+            st.error(
+                "Para guardar el estado 'Justificado' o una 'Observación', ejecuta primero "
+                "la migración `supabase/migrations/20261116_asistencia_justificado_obs.sql` en Supabase.",
+                icon=":material/error:",
+            )
+            return False
+
+        data_to_upsert = []
+        for reg in registros:
+            fila = {
                 "fk_tiempo": fk_tiempo,
                 "categoria_id": categoria_id,
                 "jugador_id": reg["jugador_id"],
                 "estado": reg["estado"],
-                "profesor_id": current_user_id
+                "profesor_id": current_user_id,
+                "actualizado_por": current_user_id,
             }
-            for reg in registros
-        ]
+            if soporta_ext:
+                obs = (reg.get("observacion") or "").strip()
+                fila["observacion"] = obs if obs else None
+            data_to_upsert.append(fila)
+
         get_supabase().table("fact_asistencia").upsert(data_to_upsert, on_conflict="jugador_id, fk_tiempo").execute()
+        obtener_asistencia.clear()
+        obtener_asistencia_general.clear()
         return True
     except Exception as e:
         logger.error(f"Error al guardar asistencia: {e}")
-        st.error("No se pudo guardar la asistencia (posible restricción RLS o duplicado).")
+        msg = str(e)
+        if "estado_asistencia" in msg or "observacion" in msg:
+            asistencia_soporta_extendido.clear()
+            st.error(
+                "La base de datos aún no tiene la migración para 'Justificado' u 'observacion'. "
+                "Ejecuta `supabase/migrations/20261116_asistencia_justificado_obs.sql` en Supabase.",
+                icon=":material/error:",
+            )
+        else:
+            st.error("No se pudo guardar la asistencia (posible restricción RLS o duplicado).")
         return False
 
 @user_cached(ttl=60)
@@ -378,6 +417,7 @@ def obtener_asistencia_general(mes: Optional[int] = None, anio: Optional[int] = 
                 a_out["jugador_nombre"] = jug.get("nombre", "Desconocido")
                 a_out["jugador_rut"] = jug.get("rut", "Desconocido")
                 a_out["categoria"] = cat.get("nombre", "Sin Categoría")
+                a_out["observacion"] = row.get("observacion") or ""
                 a_out.pop("dim_jugador", None)
                 a_out.pop("dim_tiempo", None)
                 asistencias.append(a_out)
@@ -393,7 +433,7 @@ def obtener_asistencia_general(mes: Optional[int] = None, anio: Optional[int] = 
 
 def guardar_pago(pago_data: dict) -> bool:
     try:
-        from utils import MESES
+        from backend.utils import MESES
         pago_data = pago_data.copy()
         
         fecha_str = pago_data.pop("fecha_pago")
@@ -413,7 +453,7 @@ def guardar_pago(pago_data: dict) -> bool:
 
 def actualizar_pago(id: str, datos: dict) -> bool:
     try:
-        from utils import MESES
+        from backend.utils import MESES
         datos = datos.copy()
         if "fecha_pago" in datos:
             datos["fk_tiempo_pago"] = _fecha_to_fk_tiempo(datos.pop("fecha_pago"))
@@ -451,7 +491,7 @@ def eliminar_pago(id: str) -> bool:
 @user_cached(ttl=60)
 def obtener_pagos(mes: Optional[str] = None, anio: Optional[str] = None) -> list:
     try:
-        from utils import MESES
+        from backend.utils import MESES
         query = get_supabase().table("fact_pagos").select(
             "*, dim_jugador(nombre, rut, dim_categoria(nombre)), "
             "tpago:dim_tiempo!fact_pagos_fk_tiempo_pago_fkey(fecha), "
@@ -652,7 +692,7 @@ def crear_usuario(datos: dict) -> bool:
             try:
                 # 2. Actualizar en dim_usuario (la base de datos tiene un trigger que ya inserta el id inicial)
                 datos_guardado = datos.copy()
-                res = get_supabase().table("dim_usuario").update(datos_guardado).eq("id", new_user.user.id).execute()
+                res = admin_client.table("dim_usuario").update(datos_guardado).eq("id", new_user.user.id).execute()
                 
                 if not res.data:
                     raise Exception("No se pudo confirmar la actualización en la base de datos.")
@@ -667,7 +707,7 @@ def crear_usuario(datos: dict) -> bool:
         return False
     except Exception as e:
         logger.error(f"Error al crear usuario: {e}")
-        st.error("No se pudo crear la cuenta. Revisa los registros del sistema para más detalles.", icon=":material/error:")
+        st.error(f"No se pudo crear la cuenta: {e}", icon=":material/error:")
         return False
 
 def actualizar_usuario(user_id: str, datos: dict) -> bool:
@@ -693,46 +733,22 @@ def actualizar_usuario(user_id: str, datos: dict) -> bool:
 
 def eliminar_usuario(user_id: str) -> bool:
     try:
+        admin = _get_admin_client()
+        # Liberar referencias que bloquean el borrado (FK sin ON DELETE CASCADE):
+        # categorias asignadas, asistencias tomadas y auditoria de ediciones.
+        admin.table("dim_categoria").update({"profesor_id": None}).eq("profesor_id", user_id).execute()
+        admin.table("fact_asistencia").update({"profesor_id": None}).eq("profesor_id", user_id).execute()
+        admin.table("fact_asistencia").update({"actualizado_por": None}).eq("actualizado_por", user_id).execute()
+        admin.table("fact_pagos").update({"actualizado_por": None}).eq("actualizado_por", user_id).execute()
+
         # Al eliminar de auth.users, el ON DELETE CASCADE elimina de dim_usuario
-        res = _get_admin_client().auth.admin.delete_user(user_id)
+        admin.auth.admin.delete_user(user_id)
         return True
     except Exception as e:
         logger.error(f"Error al eliminar usuario: {e}")
-        st.error("No se pudo eliminar el usuario. Intenta de nuevo.")
+        st.error(f"No se pudo eliminar el usuario: {e}")
         return False
 
-
-def purgar_comprobantes_antiguos(meses: int) -> int:
-    """Elimina archivos físicos de comprobantes antiguos y marca la URL como PURGADA."""
-    from datetime import datetime
-    from dateutil.relativedelta import relativedelta
-    import urllib.parse
-    
-    fecha_limite = (datetime.now() - relativedelta(months=meses)).strftime("%Y-%m-%d")
-    
-    try:
-        res = get_supabase().table("fact_pagos").select("id_pago, comprobante_url").lt("fecha_pago", fecha_limite).neq("comprobante_url", "").neq("comprobante_url", "PURGADO").execute()
-        pagos = [p for p in res.data if p.get("comprobante_url") and p.get("comprobante_url") != "PURGADO"]
-        if not pagos:
-            return 0
-            
-        archivos, ids = [], []
-        for pago in pagos:
-            url = pago["comprobante_url"]
-            if "/comprobantes/" in url:
-                archivos.append(urllib.parse.unquote(url.split("/comprobantes/")[-1]))
-            ids.append(pago["id_pago"])
-            
-        if archivos:
-            get_supabase().storage.from_("comprobantes").remove(archivos)
-            
-        for id_pago in ids:
-            get_supabase().table("fact_pagos").update({"comprobante_url": "PURGADO"}).eq("id_pago", id_pago).execute()
-            
-        return len(ids)
-    except Exception as e:
-        logger.error(f"Error al purgar comprobantes: {e}")
-        return 0
 
 def destruir_datos_apoderado(apoderado_id: str) -> bool:
     """Aplica el Derecho al Olvido (Anonimización destructiva) para un apoderado."""
@@ -1037,7 +1053,7 @@ def obtener_asistencia_jugador_apoderado(jugador_id: str) -> list:
 def obtener_pagos_apoderado(apoderado_id: str) -> list:
     """Retorna el historial de pagos aprobados del apoderado (de fact_pagos)."""
     try:
-        from utils import MESES
+        from backend.utils import MESES
         res = get_supabase().table("fact_pagos").select(
             "id, monto, metodo_pago, jugador_id, "
             "tpago:dim_tiempo!fact_pagos_fk_tiempo_pago_fkey(fecha), "
@@ -1189,6 +1205,9 @@ def rechazar_comprobante(comprobante_id: str, motivo: str) -> bool:
         logger.error(f"Error al rechazar comprobante: {e}")
         st.error("No se pudo rechazar el comprobante. Intenta de nuevo.")
         return False
+
+
+def purgar_comprobantes_antiguos(meses: int) -> int:
     """Borra físicamente las imágenes de comprobantes antiguos aprobados/rechazados para cumplimiento legal (ARCOP)."""
     try:
         from datetime import datetime, timedelta
@@ -1196,40 +1215,88 @@ def rechazar_comprobante(comprobante_id: str, motivo: str) -> bool:
         fecha_str = fecha_limite.isoformat()
         
         admin_client = _get_admin_client()
+        # Se usa imagen_path (ruta interna en Storage): imagen_url es una URL firmada
+        # con sufijo ?token=..., por lo que no sirve para derivar la ruta del archivo.
         res = admin_client.table("fact_comprobantes_pendientes")\
-            .select("id, imagen_url")\
+            .select("id, imagen_path")\
             .in_("estado", ["aprobado", "rechazado"])\
             .lt("creado_en", fecha_str)\
+            .not_.is_("imagen_path", "null")\
             .execute()
             
-        comprobantes = res.data
+        comprobantes = [c for c in (res.data or []) if c.get("imagen_path")]
         if not comprobantes:
             return 0
             
-        paths_a_borrar = []
-        ids_a_actualizar = []
+        paths_a_borrar = [c["imagen_path"] for c in comprobantes]
+        ids_a_actualizar = [c["id"] for c in comprobantes]
         
-        for c in comprobantes:
-            url = c.get("imagen_url")
-            if not url: continue
-            
-            if "/comprobantes/" in url:
-                path = url.split("/comprobantes/")[-1]
-            else:
-                path = url
-                
-            paths_a_borrar.append(path)
-            ids_a_actualizar.append(c["id"])
-            
-        if paths_a_borrar:
-            admin_client.storage.from_("comprobantes").remove(paths_a_borrar)
-            
-            for c_id in ids_a_actualizar:
-                admin_client.table("fact_comprobantes_pendientes").update({
-                    "imagen_url": None
-                }).eq("id", c_id).execute()
+        admin_client.storage.from_("comprobantes").remove(paths_a_borrar)
+        
+        for c_id in ids_a_actualizar:
+            admin_client.table("fact_comprobantes_pendientes").update({
+                "imagen_url": None,
+                "imagen_path": None
+            }).eq("id", c_id).execute()
                 
         return len(paths_a_borrar)
     except Exception as e:
         logger.error(f"Error al purgar comprobantes: {e}")
         return 0
+
+
+# =============================================================================
+# CONFIGURACION SMTP (correos automaticos) - archivo cifrado en Storage privado, sin tablas
+# La contraseña se cifra con Fernet; la clave se deriva de SUPABASE_SERVICE_KEY,
+# asi que un volcado de la BD por si solo no revela la contraseña.
+# =============================================================================
+
+def _fernet():
+    import base64, hashlib
+    from cryptography.fernet import Fernet
+    clave = base64.urlsafe_b64encode(hashlib.sha256(("smtp:" + SUPABASE_SERVICE_KEY).encode()).digest())
+    return Fernet(clave)
+
+
+_SMTP_BUCKET = "config-privada"
+_SMTP_ARCHIVO = "smtp.json"
+
+
+def _bucket_config():
+    """Bucket privado de Storage (sin tablas). Se crea solo la primera vez."""
+    admin = _get_admin_client()
+    try:
+        admin.storage.get_bucket(_SMTP_BUCKET)
+    except Exception:
+        admin.storage.create_bucket(_SMTP_BUCKET, options={"public": False})
+    return admin.storage.from_(_SMTP_BUCKET)
+
+
+def obtener_config_smtp_db() -> Optional[dict]:
+    """Config SMTP guardada en Storage (password descifrada) o None si no existe."""
+    try:
+        import json
+        raw = _get_admin_client().storage.from_(_SMTP_BUCKET).download(_SMTP_ARCHIVO)
+        cfg = json.loads(raw.decode("utf-8"))
+        cfg["password"] = _fernet().decrypt(cfg.pop("password_cifrada").encode()).decode()
+        return cfg
+    except Exception as e:
+        logger.info(f"Sin config SMTP en Storage: {e}")
+        return None
+
+
+def guardar_config_smtp_db(cfg: dict) -> Optional[str]:
+    """Guarda la config en Storage. Retorna None si OK, o el mensaje de error."""
+    try:
+        import json
+        datos = {k: v for k, v in cfg.items() if k not in ("password", "origen")}
+        datos["password_cifrada"] = _fernet().encrypt(cfg["password"].encode()).decode()
+        _bucket_config().upload(
+            _SMTP_ARCHIVO,
+            json.dumps(datos, ensure_ascii=False).encode("utf-8"),
+            file_options={"content-type": "application/json", "upsert": "true"},
+        )
+        return None
+    except Exception as e:
+        logger.error(f"Error al guardar config SMTP: {e}")
+        return str(e)
