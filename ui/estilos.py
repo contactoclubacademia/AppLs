@@ -39,7 +39,6 @@ def inject_css() -> None:
            posibles, sin importar en qué versión de Streamlit corra la
            app ni dónde haya quedado anidado. */
         [data-testid="stExpandSidebarButton"],
-        [data-testid="stSidebarCollapseButton"],
         [data-testid="stSidebarCollapsedControl"],
         [data-testid="collapsedControl"] {
             visibility: visible !important;
@@ -48,8 +47,13 @@ def inject_css() -> None:
             width: auto !important;
             display: flex !important;
             z-index: 999999 !important;
-            margin-top: 25px !important;
+            margin-top: 12px !important;
             margin-left: 10px !important;
+        }
+        [data-testid="stSidebarCollapseButton"] {
+            visibility: visible !important;
+            opacity: 1 !important;
+            display: flex !important;
         }
         [data-testid="stExpandSidebarButton"] *,
         [data-testid="stSidebarCollapseButton"] *,
@@ -62,11 +66,9 @@ def inject_css() -> None:
            Streamlit define el color de texto real vía variables CSS
            (--text-color). Si el navegador/SO está en modo oscuro,
            ese texto sale blanco y se vuelve invisible sobre nuestros
-           fondos claros. Fijamos ambas cosas: la variable y el color
-           heredado, como respaldo. La forma oficial y más robusta de
-           fijar esto es el archivo .streamlit/config.toml (ver README
-           al final de este archivo). */
+           fondos claros. Fijamos color-scheme y variables como respaldo. */
         :root {
+            color-scheme: light !important;
             --text-color: #1A1A1A;
             --background-color: #FFFFFF;
             --secondary-background-color: #F4F5F7;
@@ -75,6 +77,7 @@ def inject_css() -> None:
 
         /* ── Fondo principal: gradiente sutil en vez de gris plano ── */
         .stApp {
+            color-scheme: light !important;
             background:
                 radial-gradient(ellipse at 0% 0%, rgba(200,16,46,0.04) 0%, transparent 50%),
                 radial-gradient(ellipse at 100% 100%, rgba(200,16,46,0.03) 0%, transparent 50%),
@@ -82,17 +85,26 @@ def inject_css() -> None:
             color: #1A1A1A;
         }
 
-        div.block-container {
-            padding-top: 1.2rem !important;
-            padding-bottom: 1rem !important;
+        /* Padding horizontal compacto para aprovechar bien laptops 1280/1366px
+           y pantallas con escalado DPI de Windows (125%-150%) */
+        div.block-container,
+        [data-testid="stMainBlockContainer"] {
+            padding: 1.5rem 2rem 2rem 2rem !important;
             margin-top: 0 !important;
-            max-width: 1200px;
+            max-width: 1280px;
+            width: 100% !important;
+            box-sizing: border-box !important;
+        }
+        @media (max-width: 1200px) {
+            div.block-container,
+            [data-testid="stMainBlockContainer"] {
+                padding: 1.25rem 1.25rem 1.75rem 1.25rem !important;
+            }
         }
 
-        /* Forzar texto legible en el contenido principal */
-        .main p, .main span, .main label,
-        .main h1, .main h2, .main h3, .main h4, .main h5, .main h6 {
-            color: #1A1A1A;
+        /* Evitar que columnas de Streamlit desborden o corten contenido interno */
+        [data-testid="stColumn"] {
+            min-width: 0 !important;
         }
 
         /* Header fantasma invisible */
@@ -102,10 +114,11 @@ def inject_css() -> None:
             min-height: 0px !important;
         }
 
-        /* Ajustar el primer título */
-        div.block-container h1 {
-            margin-top: -1rem !important;
-            padding-top: 0 !important;
+        /* Ajustar el primer título sin margen negativo que lo corte arriba */
+        div.block-container h1,
+        [data-testid="stMainBlockContainer"] h1 {
+            margin-top: 0 !important;
+            padding-top: 0.15rem !important;
         }
 
         /* ── Tarjetas / contenedores con borde: más profundidad ── */
@@ -246,20 +259,29 @@ def inject_css() -> None:
             margin-right: 12px !important;
         }
 
-        [data-testid="stSidebar"] .stButton>button {
-            background-color: transparent;
-            color: #FF7A7A;
-            border: 1.5px solid #C8102E;
-            border-radius: 8px;
-            font-weight: 600;
-            padding: 10px 0;
-            width: 100%;
-            transition: all .2s ease;
+        [data-testid="stSidebar"] .stButton > button {
+            background: transparent !important;
+            color: #FF7A7A !important;
+            border: 1.5px solid #C8102E !important;
+            border-radius: 8px !important;
+            font-weight: 600 !important;
+            padding: 10px 0 !important;
+            width: 100% !important;
+            box-shadow: none !important;
+            transition: all .2s ease !important;
         }
-        [data-testid="stSidebar"] .stButton>button:hover {
-            background-color: #C8102E;
-            color: #FFFFFF;
-            border-color: #C8102E;
+        [data-testid="stSidebar"] .stButton > button p,
+        [data-testid="stSidebar"] .stButton > button span {
+            color: #FF7A7A !important;
+        }
+        [data-testid="stSidebar"] .stButton > button:hover {
+            background: #C8102E !important;
+            color: #FFFFFF !important;
+            border-color: #C8102E !important;
+        }
+        [data-testid="stSidebar"] .stButton > button:hover p,
+        [data-testid="stSidebar"] .stButton > button:hover span {
+            color: #FFFFFF !important;
         }
 
         /* ==================== HEADERS DE PÁGINA ==================== */
@@ -272,13 +294,24 @@ def inject_css() -> None:
         .page-header p  { margin: 2px 0 0 0; color: #6B7280; font-size: 14px; }
 
         .topbar-chip {
-            display: inline-block; float: right; background: #FFFFFF;
-            padding: 7px 16px; border-radius: 20px; border: 1px solid #E2E4E8;
-            font-size: 12px; color: #374151; font-weight: 500;
+            display: flex;
+            align-items: center;
+            width: fit-content;
+            max-width: 100%;
+            margin-left: auto;
+            margin-bottom: 4px;
+            background: #FFFFFF;
+            padding: 7px 16px;
+            border-radius: 20px;
+            border: 1px solid #E2E4E8;
+            font-size: 12px;
+            color: #374151;
+            font-weight: 500;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
         }
         .topbar-dot {
             display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-            background: #22C55E; margin-right: 6px;
+            background: #22C55E; margin-right: 6px; flex-shrink: 0;
         }
 
         /* ==================== LOGIN ====================
@@ -288,21 +321,57 @@ def inject_css() -> None:
         /* No se aplican estilos globales al formulario en la pantalla de login;
            el login.py inyecta su propio CSS de pantalla completa. */
 
-        /* ==================== BOTONES ==================== */
-        .stButton>button, .stFormSubmitButton>button {
+        /* ==================== BOTONES (SOLO ÁREA PRINCIPAL) ==================== */
+        [data-testid="stMain"] .stButton > button[kind="primary"],
+        [data-testid="stMain"] .stButton > button[data-testid="stBaseButton-primary"],
+        [data-testid="stMain"] .stFormSubmitButton > button[kind="primary"],
+        [data-testid="stMain"] .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"],
+        [data-testid="stMain"] .stFormSubmitButton > button:not([kind="secondary"]):not([data-testid="stBaseButton-secondaryFormSubmit"]) {
             background: linear-gradient(135deg, #C8102E 0%, #8E0B20 100%);
             color: #FFFFFF; border: none; border-radius: 8px;
-            padding: 10px 22px; font-weight: 600; letter-spacing: .3px;
+            padding: 9px 16px; font-weight: 600; letter-spacing: .2px;
             transition: all .2s ease;
             box-shadow: 0 4px 12px rgba(200,16,46,0.25);
         }
-        .stButton>button:hover, .stFormSubmitButton>button:hover {
+        [data-testid="stMain"] .stButton > button[kind="primary"]:hover,
+        [data-testid="stMain"] .stButton > button[data-testid="stBaseButton-primary"]:hover,
+        [data-testid="stMain"] .stFormSubmitButton > button[kind="primary"]:hover,
+        [data-testid="stMain"] .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
             transform: translateY(-1px);
             box-shadow: 0 6px 18px rgba(200,16,46,0.35);
+        }
+        [data-testid="stMain"] .stButton > button[kind="secondary"],
+        [data-testid="stMain"] .stButton > button[data-testid="stBaseButton-secondary"],
+        [data-testid="stMain"] .stFormSubmitButton > button[kind="secondary"],
+        [data-testid="stMain"] .stFormSubmitButton > button[data-testid="stBaseButton-secondaryFormSubmit"] {
+            background: #FFFFFF;
+            color: #1F2937;
+            border: 1.5px solid #D1D5DB;
+            border-radius: 8px;
+            padding: 8px 14px;
+            font-weight: 600;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+            transition: all .2s ease;
+        }
+        [data-testid="stMain"] .stButton > button[kind="secondary"]:hover,
+        [data-testid="stMain"] .stButton > button[data-testid="stBaseButton-secondary"]:hover,
+        [data-testid="stMain"] .stFormSubmitButton > button[kind="secondary"]:hover,
+        [data-testid="stMain"] .stFormSubmitButton > button[data-testid="stBaseButton-secondaryFormSubmit"]:hover {
+            border-color: #C8102E;
+            color: #C8102E;
+            background: #FFF9FA;
+        }
+        /* Permitir salto de linea limpio si la columna es angosta */
+        .stButton > button,
+        .stFormSubmitButton > button {
+            white-space: normal;
+            line-height: 1.3;
+            min-height: 38px;
         }
         /* Boton deshabilitado: gris con texto legible (antes quedaba rojo con texto oscuro) */
         .stButton>button:disabled, .stFormSubmitButton>button:disabled {
             background: #E2E4E8 !important; color: #6B7280 !important;
+            border-color: #D1D5DB !important;
             box-shadow: none; transform: none; cursor: not-allowed;
         }
 
@@ -343,53 +412,76 @@ def inject_css() -> None:
         div[data-testid="stAlert"] { border-radius: 10px; }
 
         /* ==================== RESPONSIVE (TELÉFONO) ====================
-           Ajustes seguros de Streamlit nativo para no romper la interfaz */
+           Ajustes seguros de Streamlit nativo para experiencia tipo app móvil */
         @media (max-width: 768px) {
-            /* Asegurar que el botón para abrir el menú en celular se vea bien */
+            /* Botón flotante limpio para abrir el menú lateral en celular */
+            [data-testid="stExpandSidebarButton"],
+            [data-testid="stSidebarCollapsedControl"],
             [data-testid="collapsedControl"] {
-                top: 15px !important;
+                position: fixed !important;
+                top: 10px !important;
                 left: 10px !important;
+                margin: 0 !important;
                 background-color: #FFFFFF !important;
                 border: 1px solid #E2E4E8 !important;
-                border-radius: 8px !important;
-                box-shadow: 0 2px 8px rgba(0,0,0,0.1) !important;
+                border-radius: 10px !important;
+                box-shadow: 0 3px 10px rgba(0, 0, 0, 0.10) !important;
+                min-width: 40px !important;
+                min-height: 40px !important;
+                align-items: center !important;
+                justify-content: center !important;
             }
+            [data-testid="stExpandSidebarButton"] svg,
             [data-testid="collapsedControl"] svg {
                 fill: #C8102E !important;
+                color: #C8102E !important;
             }
 
             .main .block-container,
+            div.block-container,
+            [data-testid="stMainBlockContainer"],
             [data-testid="stAppViewBlockContainer"] {
-                padding-top: 3.5rem !important; /* Más espacio arriba para que el contenido no tape el botón */
-                padding-left: 1rem;
-                padding-right: 1rem;
-                padding-bottom: 2rem;
+                padding-top: 3.6rem !important;
+                padding-left: 0.85rem !important;
+                padding-right: 0.85rem !important;
+                padding-bottom: 2.2rem !important;
             }
             .main .block-container h1,
+            [data-testid="stMainBlockContainer"] h1,
             [data-testid="stAppViewBlockContainer"] h1 {
                 margin-top: 0 !important;
             }
             .topbar-chip {
                 position: fixed;
-                top: 15px;
+                top: 12px;
                 right: 10px;
                 margin: 0;
-                font-size: 10px;
-                padding: 6px 10px;
+                max-width: calc(100vw - 74px);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                font-size: 11px;
+                padding: 7px 11px;
                 z-index: 99;
-                box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+                box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
             }
-            .page-header { margin-bottom: 15px; }
-            .page-header h1 { font-size: 17px !important; }
-            .page-header p { font-size: 11.5px !important; }
+            /* Botones cómodos para tocar con el dedo */
+            [data-testid="stMain"] .stButton > button,
+            [data-testid="stMain"] .stFormSubmitButton > button {
+                min-height: 44px;
+                border-radius: 11px;
+            }
+            .page-header { margin-bottom: 14px; }
+            .page-header h1 { font-size: 18px !important; }
+            .page-header p { font-size: 12px !important; }
             
-            /* Títulos generales de Streamlit (Markdown) reducidos para celular */
-            h1, .stMarkdown h1 { font-size: 18px !important; }
-            h2, .stMarkdown h2 { font-size: 16px !important; }
-            h3, .stMarkdown h3 { font-size: 15px !important; }
-            h4, .stMarkdown h4 { font-size: 14px !important; }
+            /* Títulos generales de Streamlit (Markdown) equilibrados para celular */
+            h1, .stMarkdown h1 { font-size: 20px !important; }
+            h2, .stMarkdown h2 { font-size: 17px !important; }
+            h3, .stMarkdown h3 { font-size: 15.5px !important; }
+            h4, .stMarkdown h4 { font-size: 14.5px !important; }
             
-            /* Pestañas (Tabs) más pequeñas */
+            /* Pestañas (Tabs) más limpias */
             .stTabs button p { font-size: 13px !important; }
 
             .login-wrapper { padding-top: 50px; }
@@ -397,9 +489,9 @@ def inject_css() -> None:
             .login-title { font-size: 18px !important; margin-top: 5px; }
             .login-subtitle { font-size: 12px !important; }
             
-            div[data-testid="stForm"] { padding: 15px 15px 20px 15px; }
+            div[data-testid="stForm"] { padding: 14px 14px 18px 14px; }
             .asistencia-header-row { display: none; }
-            div[data-testid="stRadio"] label p { font-size: 12.5px !important; }
+            div[data-testid="stRadio"] label p { font-size: 13.5px !important; }
             .sidebar-brand { font-size: 16px; }
         }
 

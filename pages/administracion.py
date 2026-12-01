@@ -41,7 +41,7 @@ def render_administracion() -> None:
 
         st.markdown("---")
         looker_url = st.secrets.get("LOOKER_URL", "https://datastudio.google.com/embed/reporting/59c571af-52d8-4d7d-a9ac-6ae517461b12/page/qXG8F")
-        st.iframe(looker_url, width=1000, height=800)
+        st.iframe(looker_url, width="stretch", height=800)
 
     with tab2:
         st.subheader("Gestión de Cuentas")

@@ -58,23 +58,25 @@ footer                          { visibility: hidden !important; }
 [data-testid="stToolbar"]       { visibility: hidden !important; height: 0 !important; }
 [data-testid="stDecoration"]    { display: none !important; }
 
-/* ── Lienzo: centrado vertical y horizontal en desktop ── */
+/* ── Lienzo: centrado vertical y horizontal seguro (sin recortar arriba en pantallas bajas) ── */
 [data-testid="stMain"] {
     min-height: 100vh !important;
     display: flex !important;
-    align-items: center !important;
-    justify-content: center !important;
+    flex-direction: column !important;
+    overflow-y: auto !important;
 }
 div.block-container,
 [data-testid="stMainBlockContainer"] {
     max-width: 890px !important;
     width: 92vw !important;
-    margin: 0 auto !important;
-    padding: 2rem 0 !important;
+    margin: auto !important;
+    padding: 1.5rem 0 !important;
     position: relative;
     z-index: 10;
+    box-sizing: border-box !important;
 }
-div.block-container [data-testid="stHorizontalBlock"] {
+div.block-container [data-testid="stHorizontalBlock"],
+[data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] {
     gap: 0 !important;
     align-items: stretch !important;
     border-radius: 22px !important;
@@ -83,12 +85,23 @@ div.block-container [data-testid="stHorizontalBlock"] {
     box-shadow: 0 32px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255,255,255,0.12) !important;
     animation: cardIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) both !important;
 }
-div.block-container [data-testid="stColumn"] {
+div.block-container [data-testid="stColumn"],
+[data-testid="stMainBlockContainer"] [data-testid="stColumn"] {
     display: flex !important;
     flex-direction: column !important;
     padding: 0 !important;
+    min-width: 0 !important;
 }
-div.block-container [data-testid="stColumn"] > div {
+@media (min-width: 761px) {
+    div.block-container [data-testid="stColumn"],
+    [data-testid="stMainBlockContainer"] [data-testid="stColumn"] {
+        flex: 1 1 50% !important;
+        width: 50% !important;
+        max-width: 50% !important;
+    }
+}
+div.block-container [data-testid="stColumn"] > div,
+[data-testid="stMainBlockContainer"] [data-testid="stColumn"] > div {
     flex: 1 1 auto !important;
     display: flex !important;
     flex-direction: column !important;
@@ -105,14 +118,15 @@ div.block-container [data-testid="stColumn"] > div {
     background:
         radial-gradient(circle at 50% 35%, rgba(200,16,46,0.24) 0%, transparent 60%),
         linear-gradient(160deg, #1A1A1E 0%, #0E0E11 100%) !important;
-    min-height: 510px;
-    padding: 44px 36px !important;
+    min-height: 450px;
+    padding: 36px 32px !important;
+    box-sizing: border-box !important;
     display: flex; flex-direction: column; justify-content: center; align-items: center;
 }
 .login-brand-logo {
-    width: 158px; max-width: 68%; height: auto;
+    width: 148px; max-width: 65%; height: auto;
     filter: drop-shadow(0 10px 26px rgba(0,0,0,0.65));
-    margin: 0 auto 22px auto; display: block;
+    margin: 0 auto 20px auto; display: block;
 }
 .login-brand-name {
     color: #FFFFFF !important; text-align: center !important;
@@ -130,7 +144,7 @@ div.block-container [data-testid="stColumn"] > div {
 }
 .login-brand-since {
     color: rgba(255,255,255,0.38) !important; text-align: center !important;
-    font-size: 10.5px !important; letter-spacing: 2px; text-transform: uppercase; margin-top: 28px !important;
+    font-size: 10.5px !important; letter-spacing: 2px; text-transform: uppercase; margin-top: 24px !important;
 }
 
 /* ── Panel de formulario (derecha) ── */
@@ -138,8 +152,9 @@ div.block-container [data-testid="stColumn"] > div {
     flex: 1 1 auto !important;
     height: 100% !important;
     background: #FFFFFF !important;
-    min-height: 510px;
-    padding: 44px 40px 36px 40px !important;
+    min-height: 450px;
+    padding: 36px 36px 32px 36px !important;
+    box-sizing: border-box !important;
     display: flex; flex-direction: column; justify-content: center;
 }
 .login-form-title {
@@ -192,13 +207,14 @@ div.block-container [data-testid="stTextInput"] > label {
 div.block-container .stTextInput > div > div > input {
     border: 2px solid #E5E7EB !important;
     border-radius: 10px !important;
-    padding: 12px 16px !important;
+    padding: 12px 42px 12px 16px !important;
     font-size: 14px !important;
     color: #1A1A1A !important;
     background: #F9FAFB !important;
     font-family: 'Poppins', sans-serif !important;
     transition: all 0.2s ease !important;
     height: 48px !important;
+    box-sizing: border-box !important;
 }
 div.block-container .stTextInput > div > div > input:focus {
     border-color: #C8102E !important;

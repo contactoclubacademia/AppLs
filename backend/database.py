@@ -446,6 +446,197 @@ def obtener_asistencia_general(mes: Optional[int] = None, anio: Optional[int] = 
         st.error("No se pudo cargar el historial de asistencia. Intenta recargar la página.")
         return []
 
+
+# =============================================================================
+# CAPA DE DATOS - ASISTENCIA DE PROFESORES (fact_asistencia_profesores)
+# =============================================================================
+
+@st.cache_data(ttl=120)
+def asistencia_profesores_habilitada() -> bool:
+    """Verifica si la tabla fact_asistencia_profesores existe en Supabase."""
+    try:
+        get_supabase().table("fact_asistencia_profesores").select("id").limit(1).execute()
+        return True
+    except Exception:
+        return False
+
+
+@user_cached(ttl=30)
+def obtener_asistencia_profesores(fecha: date) -> list:
+    """Retorna la asistencia de profesores registrada para una fecha dada."""
+    try:
+        fk_tiempo = _fecha_to_fk_tiempo(fecha)
+        res = (
+            get_supabase()
+            .table("fact_asistencia_profesores")
+            .select("*")
+            .eq("fk_tiempo", fk_tiempo)
+            .execute()
+        )
+        return res.data if res.data else []
+    except Exception as e:
+        logger.error(f"Error al obtener asistencia de profesores: {e}")
+        st.error("No se pudo cargar la asistencia de profesores. Intenta de nuevo.")
+        return []
+
+
+def guardar_asistencia_profesores(fecha: date, registros: list) -> bool:
+    """Guarda o actualiza (upsert) la asistencia diaria de profesores (solo Administrador)."""
+    if not registros:
+        return True
+    if st.session_state.user.get("rol") != "Administrador":
+        st.error("Solo un Administrador puede registrar la asistencia de profesores.", icon=":material/error:")
+        return False
+    try:
+        fk_tiempo = _fecha_to_fk_tiempo(fecha)
+        _asegurar_fk_tiempo(fk_tiempo)
+        current_user_id = st.session_state.user.get("id")
+        ahora_iso = datetime.utcnow().isoformat()
+
+        data_to_upsert = []
+        for reg in registros:
+            obs = (reg.get("observacion") or "").strip()
+            data_to_upsert.append({
+                "fk_tiempo": fk_tiempo,
+                "profesor_id": reg["profesor_id"],
+                "estado": reg["estado"],
+                "observacion": obs if obs else None,
+                "actualizado_en": ahora_iso,
+                "actualizado_por": current_user_id,
+            })
+
+        get_supabase().table("fact_asistencia_profesores").upsert(
+            data_to_upsert, on_conflict="fk_tiempo, profesor_id"
+        ).execute()
+        obtener_asistencia_profesores.clear()
+        obtener_asistencia_profesores_general.clear()
+        obtener_mi_asistencia_profesor.clear()
+        return True
+    except Exception as e:
+        logger.error(f"Error al guardar asistencia de profesores: {e}")
+        msg = str(e)
+        if "fact_asistencia_profesores" in msg or "estado_asistencia" in msg:
+            asistencia_profesores_habilitada.clear()
+            st.error(
+                "La tabla `fact_asistencia_profesores` aún no existe en la base de datos. "
+                "Ejecuta la migración `supabase/migrations/20261201_asistencia_profesores.sql` en Supabase.",
+                icon=":material/error:",
+            )
+        else:
+            st.error("No se pudo guardar la asistencia de profesores. Intenta de nuevo.", icon=":material/error:")
+        return False
+
+
+def registrar_asistencia_profesor_individual(fecha: date, profesor_id: str, estado: str = "Presente") -> bool:
+    """Registra o actualiza únicamente la asistencia de un profesor (usado al escanear QR)."""
+    if st.session_state.user.get("rol") != "Administrador":
+        st.error("Solo un Administrador puede registrar la asistencia de profesores.", icon=":material/error:")
+        return False
+    try:
+        fk_tiempo = _fecha_to_fk_tiempo(fecha)
+        _asegurar_fk_tiempo(fk_tiempo)
+        current_user_id = st.session_state.user.get("id")
+        ahora_iso = datetime.utcnow().isoformat()
+
+        fila = {
+            "fk_tiempo": fk_tiempo,
+            "profesor_id": profesor_id,
+            "estado": estado,
+            "actualizado_en": ahora_iso,
+            "actualizado_por": current_user_id,
+        }
+        get_supabase().table("fact_asistencia_profesores").upsert(
+            fila, on_conflict="fk_tiempo, profesor_id"
+        ).execute()
+        obtener_asistencia_profesores.clear()
+        obtener_asistencia_profesores_general.clear()
+        obtener_mi_asistencia_profesor.clear()
+        return True
+    except Exception as e:
+        logger.error(f"Error al registrar asistencia individual por QR: {e}")
+        msg = str(e)
+        if "fact_asistencia_profesores" in msg or "estado_asistencia" in msg:
+            asistencia_profesores_habilitada.clear()
+            st.error(
+                "La tabla `fact_asistencia_profesores` aún no existe en la base de datos. "
+                "Ejecuta la migración `supabase/migrations/20261201_asistencia_profesores.sql` en Supabase.",
+                icon=":material/error:",
+            )
+        else:
+            st.error("No se pudo registrar la asistencia del profesor.", icon=":material/error:")
+        return False
+
+
+@user_cached(ttl=60)
+def obtener_asistencia_profesores_general(mes: Optional[int] = None, anio: Optional[int] = None) -> list:
+    """Retorna el historial mensual de asistencia de profesores."""
+    try:
+        query = get_supabase().table("fact_asistencia_profesores").select(
+            "*, dim_usuario(nombre, telefono), dim_tiempo(fecha)"
+        )
+
+        if anio and mes:
+            import calendar
+            ultimo_dia = calendar.monthrange(anio, mes)[1]
+            fk_inicio = int(f"{anio}{mes:02d}01")
+            fk_fin = int(f"{anio}{mes:02d}{ultimo_dia:02d}")
+            query = query.gte("fk_tiempo", fk_inicio).lte("fk_tiempo", fk_fin)
+
+        res = query.execute()
+        asistencias = []
+        if res.data:
+            for row in res.data:
+                t_obj = row.get("dim_tiempo") or {}
+                prof = row.get("dim_usuario") or {}
+                a_out = row.copy()
+                a_out["fecha"] = t_obj.get("fecha", "")
+                a_out["profesor_nombre"] = prof.get("nombre", "Desconocido")
+                a_out["profesor_telefono"] = prof.get("telefono") or ""
+                a_out["observacion"] = row.get("observacion") or ""
+                a_out.pop("dim_usuario", None)
+                a_out.pop("dim_tiempo", None)
+                asistencias.append(a_out)
+        return asistencias
+    except Exception as e:
+        logger.error(f"Error al obtener historial de asistencia de profesores: {e}")
+        st.error("No se pudo cargar el historial de asistencia de profesores. Intenta recargar la página.")
+        return []
+
+
+@user_cached(ttl=60)
+def obtener_mi_asistencia_profesor(
+    profesor_id: str, mes: Optional[int] = None, anio: Optional[int] = None
+) -> list:
+    """Retorna los registros de asistencia propios de un profesor (para su panel de Inicio)."""
+    try:
+        query = (
+            get_supabase()
+            .table("fact_asistencia_profesores")
+            .select("fk_tiempo, estado, observacion, dim_tiempo(fecha)")
+            .eq("profesor_id", profesor_id)
+        )
+        if anio and mes:
+            import calendar
+            ultimo_dia = calendar.monthrange(anio, mes)[1]
+            fk_inicio = int(f"{anio}{mes:02d}01")
+            fk_fin = int(f"{anio}{mes:02d}{ultimo_dia:02d}")
+            query = query.gte("fk_tiempo", fk_inicio).lte("fk_tiempo", fk_fin)
+
+        res = query.order("fk_tiempo", desc=True).execute()
+        salida = []
+        for row in (res.data or []):
+            t_obj = row.get("dim_tiempo") or {}
+            salida.append({
+                "fk_tiempo": row.get("fk_tiempo"),
+                "fecha": t_obj.get("fecha", ""),
+                "estado": row.get("estado", ""),
+                "observacion": row.get("observacion") or "",
+            })
+        return salida
+    except Exception as e:
+        logger.warning(f"No se pudo cargar la asistencia propia del profesor: {e}")
+        return []
+
 # =============================================================================
 # CAPA DE DATOS - PAGOS (fact_pagos)
 # =============================================================================

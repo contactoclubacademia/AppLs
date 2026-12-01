@@ -75,9 +75,11 @@ def _render_topbar() -> None:
 def _route(seleccion: str) -> None:
     """Routing con imports al top (lazy load opcional)."""
     routes = {
+        "Inicio": ("pages.inicio_profesor", "render_inicio_profesor"),
         "Registrar Jugador": ("pages.registro", "render_registro"),
         "Plantillas": ("pages.plantillas", "render_plantillas"),
         "Control de Asistencia": ("pages.asistencia", "render_asistencia"),
+        "Mi QR": ("pages.asistencia", "render_mi_qr_page"),
         "Categorias": ("pages.categorias", "render_categorias"),
         "Pagos": ("pages.pagos", "render_pagos"),
         "Administración": ("pages.administracion", "render_administracion"),
@@ -112,16 +114,21 @@ def render_sidebar() -> str:
         opciones_disponibles = st.session_state.user.get("permisos") or []
         
         # Módulos válidos del sistema
-        modulos_validos = ["Registrar Jugador", "Plantillas", "Control de Asistencia", "Categorias", "Pagos", "Administración", "Portal Apoderado"]
+        modulos_validos = ["Inicio", "Registrar Jugador", "Plantillas", "Control de Asistencia", "Mi QR", "Categorias", "Pagos", "Administración", "Portal Apoderado"]
         
         if rol == "Administrador":
             opciones = ["Registrar Jugador", "Plantillas", "Control de Asistencia", "Categorias", "Pagos", "Administración"]
         elif rol == "Apoderado":
             opciones = ["Portal Apoderado"]
         else:
-            opciones = opciones_disponibles
+            opciones = list(opciones_disponibles)
             if not opciones:
                 opciones = ["Control de Asistencia"] # Fallback
+            if rol == "Profesor":
+                if "Inicio" not in opciones:
+                    opciones.insert(0, "Inicio")
+                if "Mi QR" not in opciones:
+                    opciones.append("Mi QR")
 
         # Filtrar solo opciones válidas
         opciones = [opt for opt in opciones if opt in modulos_validos]
@@ -130,14 +137,23 @@ def render_sidebar() -> str:
             st.error("Tu usuario no tiene módulos asignados.")
             return None
 
+        nav_target = st.session_state.pop("_nav_target", None)
+        if nav_target and nav_target in opciones:
+            st.session_state.current_page = nav_target
+            st.session_state["main_nav_radio"] = nav_target
+
         if "current_page" not in st.session_state or st.session_state.current_page not in opciones:
             st.session_state.current_page = opciones[0]
+        if "main_nav_radio" not in st.session_state or st.session_state["main_nav_radio"] not in opciones:
+            st.session_state["main_nav_radio"] = st.session_state.current_page
 
         # Iconos para cada opción (Material Icons nativos)
         iconos_nav = {
+            "Inicio": ":material/home:",
             "Registrar Jugador": ":material/person_add:",
             "Plantillas": ":material/table_chart:",
             "Control de Asistencia": ":material/calendar_month:",
+            "Mi QR": ":material/qr_code_2:",
             "Categorias": ":material/category:",
             "Pagos": ":material/payments:",
             "Administración": ":material/admin_panel_settings:",
@@ -147,7 +163,6 @@ def render_sidebar() -> str:
         seleccion = st.radio(
             "Navegación",
             opciones,
-            index=opciones.index(st.session_state.current_page),
             format_func=lambda x: f"{iconos_nav.get(x, '')}\u00A0\u00A0{x}",
             label_visibility="collapsed",
             key="main_nav_radio",

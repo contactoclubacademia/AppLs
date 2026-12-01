@@ -100,10 +100,10 @@ _CATEGORIAS_CSS = """
     gap: 8px;
 }
 
-/* ==================== 3 KPI CARDS ==================== */
+/* ==================== 3 KPI CARDS ADAPTATIVAS ==================== */
 .cat-kpi-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
     gap: 14px;
     margin: 14px 0 18px 0;
 }
@@ -364,32 +364,32 @@ div[class*="st-key-pop_add_hor_"] button span {
     color: inherit !important;
 }
 
-/* ==================== RESPONSIVE (TABLET Y MÓVIL) ==================== */
-@media (max-width: 820px) {
-    .cat-kpi-grid {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 8px;
+/* Grilla adaptable para horario semanal: 7 días en pantallas anchas, auto-ajuste en laptops/tablets */
+div[class*="st-key-hor_grid_"] [data-testid="stHorizontalBlock"] {
+    display: grid !important;
+    grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)) !important;
+    gap: 6px !important;
+}
+div[class*="st-key-hor_grid_"] [data-testid="stColumn"] {
+    width: 100% !important;
+    min-width: 0 !important;
+}
+
+/* ==================== RESPONSIVE (LAPTOP ANGOSTO, TABLET Y MÓVIL) ==================== */
+@media (max-width: 1120px) {
+    /* En laptops con sidebar abierto, apilar panel de profesor y horario para que no se aplasten */
+    div[class*="st-key-cat_card_"] [data-testid="stHorizontalBlock"]:has(div[class*="st-key-hor_grid_"]) {
+        display: flex !important;
+        flex-wrap: wrap !important;
+        gap: 16px !important;
     }
-    .cat-kpi-card { padding: 10px 12px; gap: 10px; }
-    .cat-kpi-icon { width: 36px; height: 36px; }
-    .cat-kpi-label { font-size: 11.5px; }
-    .cat-kpi-val { font-size: 20px; }
-    /* Horario de 7 días: grilla adaptable en pantallas medianas/chicas */
-    div[class*="st-key-hor_grid_"] [data-testid="stHorizontalBlock"] {
-        display: grid !important;
-        grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
-        gap: 8px !important;
-    }
-    div[class*="st-key-hor_grid_"] [data-testid="stColumn"] {
+    div[class*="st-key-cat_card_"] [data-testid="stHorizontalBlock"]:has(div[class*="st-key-hor_grid_"]) > [data-testid="stColumn"] {
+        flex: 1 1 100% !important;
         width: 100% !important;
-        min-width: 0 !important;
+        min-width: 100% !important;
     }
 }
-@media (max-width: 560px) {
-    .cat-kpi-grid {
-        grid-template-columns: 1fr;
-        gap: 8px;
-    }
+@media (max-width: 900px) {
     div[class*="st-key-cat_card_"] [data-testid="stHorizontalBlock"]:has(div[class*="st-key-cat_toggle_"]) {
         display: flex !important;
         flex-wrap: wrap !important;
@@ -409,6 +409,18 @@ div[class*="st-key-pop_add_hor_"] button span {
         flex: 0 0 44px !important;
         width: 44px !important;
         min-width: 44px !important;
+    }
+}
+@media (max-width: 820px) {
+    .cat-kpi-card { padding: 10px 12px; gap: 10px; }
+    .cat-kpi-icon { width: 36px; height: 36px; }
+    .cat-kpi-label { font-size: 11.5px; }
+    .cat-kpi-val { font-size: 20px; }
+}
+@media (max-width: 560px) {
+    .cat-kpi-grid {
+        grid-template-columns: 1fr;
+        gap: 8px;
     }
     div[class*="st-key-hor_grid_"] [data-testid="stHorizontalBlock"] {
         grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
@@ -460,7 +472,7 @@ def _render_crear_categoria(categorias: list, nombres_profesores: list, mapa_pro
             del st.session_state.msg_crear_exito
 
         with st.form("form_crear_cat", clear_on_submit=True):
-            cc1, cc2, cc3 = st.columns([1.2, 1.3, 0.85], vertical_alignment="bottom")
+            cc1, cc2, cc3 = st.columns([1.2, 1.3, 1.0], vertical_alignment="bottom")
             with cc1:
                 nombre_nueva = st.text_input("Nombre de la categoría *", placeholder="Ej: Sub-14")
             with cc2:
@@ -589,7 +601,7 @@ def _render_tarjeta_categoria(
     etiqueta_jug = "1 jugador" if n_jugadores == 1 else f"{n_jugadores} jugadores"
 
     with st.container(border=True, key=f"cat_card_{cat_id}"):
-        col_info, col_btn, col_del = st.columns([4.4, 1.15, 0.45], vertical_alignment="center")
+        col_info, col_btn, col_del = st.columns([3.8, 1.45, 0.65], vertical_alignment="center")
         with col_info:
             st.markdown(
                 f"""

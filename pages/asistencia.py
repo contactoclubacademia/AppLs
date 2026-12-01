@@ -7,20 +7,36 @@ historial mensual con filtros sin pérdida de vista.
 =============================================================================
 """
 
+import base64
+import hashlib
 import io
 from datetime import date
 from html import escape as html_escape
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
 from backend.database import (
+    asistencia_profesores_habilitada,
     guardar_asistencia,
+    guardar_asistencia_profesores,
     obtener_asistencia,
     obtener_asistencia_general,
+    obtener_asistencia_profesores,
+    obtener_asistencia_profesores_general,
     obtener_categorias,
     obtener_horarios_categoria,
     obtener_jugadores,
+    obtener_profesores,
+    registrar_asistencia_profesor_individual,
+)
+from backend.qr_utils import (
+    QR_INTERVALO_SEG,
+    decodificar_qr_imagen,
+    generar_qr_puro_png,
+    segundos_restantes_qr,
+    validar_codigo_qr_profesor_detallado,
 )
 from backend.utils import MESES, verificar_permisos
 
@@ -50,11 +66,11 @@ _SVG_BARRAS = (
 
 _ASISTENCIA_CSS = """
 <style>
-/* ==================== KPI CARDS (4 TARJETAS) ==================== */
+/* ==================== KPI CARDS (4 TARJETAS ADAPTATIVAS) ==================== */
 .asist-kpi-grid {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
     margin: 6px 0 18px 0;
 }
 .asist-kpi-card {
@@ -176,7 +192,8 @@ div[data-testid="stDateInput"] [data-baseweb="input"] {
 div[data-testid="stDateInput"] input {
     border: none !important;
 }
-.st-key-asist_buscador [data-testid="stTextInputRootElement"] {
+.st-key-asist_buscador [data-testid="stTextInputRootElement"],
+.st-key-asist_prof_buscador [data-testid="stTextInputRootElement"] {
     border-radius: 10px !important;
     border: 1.5px solid #D9DCE3 !important;
     background: #F9FAFB !important;
@@ -184,17 +201,21 @@ div[data-testid="stDateInput"] input {
     align-items: center !important;
 }
 .st-key-asist_buscador [data-baseweb="base-input"],
-.st-key-asist_buscador input {
+.st-key-asist_buscador input,
+.st-key-asist_prof_buscador [data-baseweb="base-input"],
+.st-key-asist_prof_buscador input {
     border: none !important;
     box-shadow: none !important;
     background: transparent !important;
 }
-.st-key-asist_buscador input {
+.st-key-asist_buscador input,
+.st-key-asist_prof_buscador input {
     padding-left: 4px !important;
 }
 
 /* ==================== TARJETA DE PLANTILLA ==================== */
-.st-key-asist_roster_card {
+.st-key-asist_roster_card,
+.st-key-asist_prof_card {
     background: #FFFFFF !important;
     border-radius: 16px !important;
     border: 1px solid #E2E4E8 !important;
@@ -210,7 +231,8 @@ div[data-testid="stDateInput"] input {
 }
 
 /* Botones masivos Todos Presentes / Todos Ausentes */
-.st-key-btn_all_pres button {
+.st-key-btn_all_pres button,
+.st-key-btn_prof_all_pres button {
     background: #ECFDF5 !important;
     color: #166534 !important;
     border: 1.5px solid #86EFAC !important;
@@ -220,12 +242,14 @@ div[data-testid="stDateInput"] input {
     font-weight: 600 !important;
     box-shadow: none !important;
 }
-.st-key-btn_all_pres button:hover {
+.st-key-btn_all_pres button:hover,
+.st-key-btn_prof_all_pres button:hover {
     background: #D1FAE5 !important;
     border-color: #22C55E !important;
     transform: none !important;
 }
-.st-key-btn_all_aus button {
+.st-key-btn_all_aus button,
+.st-key-btn_prof_all_aus button {
     background: #FEF2F2 !important;
     color: #991B1B !important;
     border: 1.5px solid #FCA5A5 !important;
@@ -235,19 +259,22 @@ div[data-testid="stDateInput"] input {
     font-weight: 600 !important;
     box-shadow: none !important;
 }
-.st-key-btn_all_aus button:hover {
+.st-key-btn_all_aus button:hover,
+.st-key-btn_prof_all_aus button:hover {
     background: #FEE2E2 !important;
     border-color: #EF4444 !important;
     transform: none !important;
 }
 .st-key-btn_all_pres button p, .st-key-btn_all_pres button span,
-.st-key-btn_all_aus  button p, .st-key-btn_all_aus  button span {
+.st-key-btn_all_aus  button p, .st-key-btn_all_aus  button span,
+.st-key-btn_prof_all_pres button p, .st-key-btn_prof_all_pres button span,
+.st-key-btn_prof_all_aus  button p, .st-key-btn_prof_all_aus  button span {
     color: inherit !important;
     font-size: 13px !important;
     white-space: nowrap !important;
 }
 
-/* ==================== FILA DE JUGADOR ==================== */
+/* ==================== FILA DE JUGADOR / PROFESOR ==================== */
 .asist-player-cell {
     display: flex;
     align-items: center;
@@ -276,6 +303,7 @@ div[data-testid="stDateInput"] input {
 }
 .asist-player-name { font-weight: 600; color: #111827; }
 .asist-player-rut  { font-weight: 400; color: #4B5563; font-size: 13.5px; }
+.asist-prof-sub    { display: block; font-size: 12.5px; color: #6B7280; margin-top: 1px; }
 .asist-row-sep {
     border: none;
     border-top: 1px solid #F0F1F4;
@@ -283,7 +311,8 @@ div[data-testid="stDateInput"] input {
 }
 
 /* ==================== SEGMENTED CONTROL 3 ESTADOS ==================== */
-.st-key-asist_roster_card div:has(> button[data-testid^="stBaseButton-segmented_control"]) {
+.st-key-asist_roster_card div:has(> button[data-testid^="stBaseButton-segmented_control"]),
+.st-key-asist_prof_card div:has(> button[data-testid^="stBaseButton-segmented_control"]) {
     background: #FAF8F8;
     border: 1px solid #E2DADA;
     border-radius: 10px;
@@ -292,37 +321,45 @@ div[data-testid="stDateInput"] input {
     width: 100%;
     display: flex !important;
 }
-.st-key-asist_roster_card button[data-testid^="stBaseButton-segmented_control"] {
+.st-key-asist_roster_card button[data-testid^="stBaseButton-segmented_control"],
+.st-key-asist_prof_card button[data-testid^="stBaseButton-segmented_control"] {
     flex: 1 1 0 !important;
     border-radius: 8px !important;
     border: none !important;
-    font-size: 13px !important;
+    font-size: 12.5px !important;
     font-weight: 600 !important;
-    padding: 5px 10px !important;
+    padding: 5px 6px !important;
     min-height: 34px !important;
+    min-width: 0 !important;
     box-shadow: none !important;
     background: transparent !important;
     color: #4B5563 !important;
 }
-.st-key-asist_roster_card button[data-testid^="stBaseButton-segmented_control"] p {
+.st-key-asist_roster_card button[data-testid^="stBaseButton-segmented_control"] p,
+.st-key-asist_prof_card button[data-testid^="stBaseButton-segmented_control"] p {
     color: inherit !important;
-    font-size: 13px !important;
+    font-size: 12.5px !important;
     margin: 0 !important;
+    white-space: nowrap !important;
 }
 /* Colores de estado activo por posición: 1=Presente, 2=Ausente, 3=Justificado */
-.st-key-asist_roster_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(1) {
+.st-key-asist_roster_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(1),
+.st-key-asist_prof_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(1) {
     background: #2E6F40 !important;
     color: #FFFFFF !important;
 }
-.st-key-asist_roster_card button[data-testid="stBaseButton-segmented_control"]:nth-child(1) {
+.st-key-asist_roster_card button[data-testid="stBaseButton-segmented_control"]:nth-child(1),
+.st-key-asist_prof_card button[data-testid="stBaseButton-segmented_control"]:nth-child(1) {
     background: #E7F6EC !important;
     color: #166534 !important;
 }
-.st-key-asist_roster_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(2) {
+.st-key-asist_roster_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(2),
+.st-key-asist_prof_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(2) {
     background: #7F0E20 !important;
     color: #FFFFFF !important;
 }
-.st-key-asist_roster_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(3) {
+.st-key-asist_roster_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(3),
+.st-key-asist_prof_card button[data-testid="stBaseButton-segmented_controlActive"]:nth-child(3) {
     background: #B45309 !important;
     color: #FFFFFF !important;
 }
@@ -334,18 +371,59 @@ div[data-testid="stDateInput"] input {
     font-weight: 500;
     padding-top: 8px;
 }
-.st-key-btn_guardar_asist button {
+.st-key-btn_guardar_asist button,
+.st-key-btn_guardar_asist_prof button {
     background: linear-gradient(135deg, #8E0B20 0%, #680717 100%) !important;
     border-radius: 10px !important;
     font-weight: 700 !important;
     padding: 10px 22px !important;
 }
 
-/* ==================== RESPONSIVE (TABLET Y MÓVIL) ==================== */
-@media (max-width: 960px) {
-    .asist-kpi-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 10px;
+/* ==================== RESPONSIVE (LAPTOP ANGOSTO, TABLET Y MÓVIL) ==================== */
+@media (max-width: 1120px) {
+    /* En laptops 1280/1366px con sidebar abierto o 125% zoom:
+       encabezado con botones lado a lado debajo del título y filas con nombre arriba */
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_prof_all_pres) {
+        display: flex !important;
+        flex-wrap: wrap !important;
+        gap: 8px !important;
+    }
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres) > [data-testid="stColumn"]:nth-child(1),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_prof_all_pres) > [data-testid="stColumn"]:nth-child(1) {
+        flex: 1 1 100% !important;
+        width: 100% !important;
+        min-width: 100% !important;
+    }
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres) > [data-testid="stColumn"]:nth-child(2),
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres) > [data-testid="stColumn"]:nth-child(3),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_prof_all_pres) > [data-testid="stColumn"]:nth-child(2),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_prof_all_pres) > [data-testid="stColumn"]:nth-child(3) {
+        flex: 1 1 calc(50% - 4px) !important;
+        max-width: calc(50% - 4px) !important;
+        min-width: 0 !important;
+    }
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) {
+        display: flex !important;
+        flex-wrap: wrap !important;
+        gap: 8px !important;
+    }
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) > [data-testid="stColumn"]:nth-child(1),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) > [data-testid="stColumn"]:nth-child(1) {
+        flex: 1 1 100% !important;
+        width: 100% !important;
+        min-width: 100% !important;
+    }
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) > [data-testid="stColumn"]:nth-child(2),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) > [data-testid="stColumn"]:nth-child(2) {
+        flex: 1.4 1 240px !important;
+        min-width: 0 !important;
+    }
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) > [data-testid="stColumn"]:nth-child(3),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) > [data-testid="stColumn"]:nth-child(3) {
+        flex: 1 1 180px !important;
+        min-width: 0 !important;
     }
 }
 @media (max-width: 640px) {
@@ -364,38 +442,33 @@ div[data-testid="stDateInput"] input {
     .asist-kpi-label { font-size: 11px; }
     .asist-kpi-val, .asist-kpi-pct-num { font-size: 19px; }
     .asist-card-title { font-size: 16px; margin-bottom: 4px; }
-    /* En celular: título y buscador arriba a lo ancho, botones Todos Presentes/Ausentes lado a lado */
-    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres) {
-        display: flex !important;
-        flex-wrap: wrap !important;
-        gap: 10px !important;
-    }
-    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres) > [data-testid="stColumn"]:nth-child(1),
-    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres) > [data-testid="stColumn"]:nth-child(2) {
-        flex: 1 1 100% !important;
-        width: 100% !important;
-        min-width: 100% !important;
-    }
-    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres) > [data-testid="stColumn"]:nth-child(3),
-    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has(.st-key-btn_all_pres) > [data-testid="stColumn"]:nth-child(4) {
-        flex: 1 1 calc(50% - 5px) !important;
-        max-width: calc(50% - 5px) !important;
-        min-width: 0 !important;
-    }
-    .st-key-btn_all_pres button, .st-key-btn_all_aus button {
+    .st-key-btn_all_pres button, .st-key-btn_all_aus button,
+    .st-key-btn_prof_all_pres button, .st-key-btn_prof_all_aus button {
         padding: 7px 8px !important;
         font-size: 12px !important;
     }
-    .st-key-btn_all_pres button p, .st-key-btn_all_aus button p {
+    .st-key-btn_all_pres button p, .st-key-btn_all_aus button p,
+    .st-key-btn_prof_all_pres button p, .st-key-btn_prof_all_aus button p {
         font-size: 12px !important;
     }
     .asist-player-cell { gap: 10px; padding: 6px 0 2px 0; }
     .asist-avatar { width: 34px; height: 34px; font-size: 12px; }
     .asist-player-text { font-size: 14px; }
     .asist-player-rut { display: block; font-size: 12px; }
-    .st-key-asist_roster_card button[data-testid^="stBaseButton-segmented_control"] {
-        min-height: 40px !important;
-        font-size: 12.5px !important;
+    .st-key-asist_roster_card button[data-testid^="stBaseButton-segmented_control"],
+    .st-key-asist_prof_card button[data-testid^="stBaseButton-segmented_control"] {
+        min-height: 42px !important;
+        padding: 6px 4px !important;
+        font-size: 12px !important;
+    }
+    .st-key-asist_roster_card button[data-testid^="stBaseButton-segmented_control"] p,
+    .st-key-asist_prof_card button[data-testid^="stBaseButton-segmented_control"] p {
+        font-size: 12px !important;
+    }
+    .st-key-btn_guardar_asist button,
+    .st-key-btn_guardar_asist_prof button {
+        min-height: 48px !important;
+        font-size: 15px !important;
     }
     .asist-footer-count { text-align: center; padding-bottom: 4px; }
 }
@@ -575,17 +648,9 @@ def _render_tomar_asistencia(categorias: list) -> None:
     _render_kpi_cards(total, presentes, ausentes_justif, pct)
 
     with st.container(border=True, key="asist_roster_card"):
-        h_title, h_busq, h_pres, h_aus = st.columns([2.1, 1.9, 1.15, 1.15], vertical_alignment="center")
+        h_title, h_pres, h_aus = st.columns([2.6, 1.25, 1.25], vertical_alignment="center")
         with h_title:
             st.markdown(f'<p class="asist-card-title">Plantilla - {html_escape(cat_nombre)}</p>', unsafe_allow_html=True)
-        with h_busq:
-            busqueda = st.text_input(
-                "Buscador",
-                placeholder="Buscador",
-                icon=":material/search:",
-                label_visibility="collapsed",
-                key="asist_buscador",
-            )
         with h_pres:
             if st.button("Todos Presentes", icon=":material/check:", width="stretch", key="btn_all_pres"):
                 for j in jugadores:
@@ -598,6 +663,14 @@ def _render_tomar_asistencia(categorias: list) -> None:
                     borrador[j["id"]]["estado"] = "Ausente"
                 st.session_state["asist_ver"] = ver + 1
                 st.rerun()
+
+        busqueda = st.text_input(
+            "Buscador",
+            placeholder="Buscar jugador por nombre o RUT...",
+            icon=":material/search:",
+            label_visibility="collapsed",
+            key="asist_buscador",
+        )
 
         st.markdown('<hr class="asist-row-sep">', unsafe_allow_html=True)
 
@@ -620,7 +693,7 @@ def _render_tomar_asistencia(categorias: list) -> None:
                 rut = j.get("rut", "")
                 ini = _iniciales(nombre)
 
-                col_p, col_est, col_obs = st.columns([4.0, 3.3, 2.3], vertical_alignment="center")
+                col_p, col_est, col_obs = st.columns([3.3, 3.8, 2.3], vertical_alignment="center")
                 with col_p:
                     st.markdown(
                         f"""
@@ -777,6 +850,756 @@ def _render_historial_asistencia(categorias: list) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# ASISTENCIA DE PROFESORES (SOLO ADMINISTRADOR)
+# ---------------------------------------------------------------------------
+
+def _sincronizar_borrador_profesores(fecha_str: str, profesores: list) -> None:
+    """Inicializa o actualiza el borrador de asistencia de profesores en session_state."""
+    if st.session_state.get("asist_prof_ctx") != fecha_str:
+        previa_lista = obtener_asistencia_profesores(fecha_str)
+        previa = {a["profesor_id"]: a for a in previa_lista}
+        borrador = {}
+        for p in profesores:
+            pid = p["id"]
+            reg = previa.get(pid, {})
+            est = reg.get("estado", "Presente")
+            if est not in _OPCIONES_ESTADO:
+                est = "Presente"
+            borrador[pid] = {
+                "estado": est,
+                "obs": reg.get("observacion") or "",
+            }
+        st.session_state["asist_prof_ctx"] = fecha_str
+        st.session_state["asist_prof_draft"] = borrador
+        st.session_state["asist_prof_tiene_previa"] = bool(previa_lista)
+        st.session_state["asist_prof_ver"] = st.session_state.get("asist_prof_ver", 0) + 1
+    else:
+        borrador = st.session_state.setdefault("asist_prof_draft", {})
+        for p in profesores:
+            if p["id"] not in borrador:
+                borrador[p["id"]] = {"estado": "Presente", "obs": ""}
+
+
+def _actualizar_estado_profesor(pid: str, widget_key: str) -> None:
+    """Callback al cambiar el segmented_control de un profesor."""
+    val = st.session_state.get(widget_key)
+    borrador = st.session_state.get("asist_prof_draft", {})
+    if pid in borrador:
+        if val in _OPCIONES_ESTADO:
+            borrador[pid]["estado"] = val
+        else:
+            st.session_state[widget_key] = borrador[pid]["estado"]
+
+
+def _actualizar_obs_profesor(pid: str, widget_key: str) -> None:
+    """Callback al editar la observación de un profesor."""
+    borrador = st.session_state.get("asist_prof_draft", {})
+    if pid in borrador:
+        borrador[pid]["obs"] = st.session_state.get(widget_key, "")
+
+
+def _render_tomar_asistencia_profesores(profesores: list, categorias_por_prof: dict) -> None:
+    """Vista de toma de asistencia diaria de profesores (solo Administrador)."""
+    c_fecha, c_info = st.columns([1.6, 3.6], vertical_alignment="bottom")
+    with c_fecha:
+        fecha_sel = st.date_input(
+            "Fecha de asistencia",
+            value=date.today(),
+            format="DD/MM/YYYY",
+            key="asist_prof_fecha_sel",
+        )
+
+    fecha_str = fecha_sel.strftime("%Y-%m-%d")
+    _sincronizar_borrador_profesores(fecha_str, profesores)
+    borrador = st.session_state["asist_prof_draft"]
+    ver = st.session_state.get("asist_prof_ver", 0)
+
+    with c_info:
+        if st.session_state.get("asist_prof_tiene_previa"):
+            st.info(
+                f"Ya existe asistencia registrada para el **{fecha_sel.strftime('%d/%m/%Y')}**. "
+                "Puedes modificarla y volver a guardar.",
+                icon=":material/edit_calendar:",
+            )
+
+    total = len(profesores)
+    presentes = sum(1 for p in profesores if borrador[p["id"]]["estado"] == "Presente")
+    ausentes_justif = total - presentes
+    pct = round((presentes / total) * 100) if total else 0
+
+    _render_kpi_cards(
+        total,
+        presentes,
+        ausentes_justif,
+        pct,
+        label_total="Total Profesores:",
+        label_aus="Ausentes / Justif.:",
+    )
+
+    with st.container(border=True, key="asist_prof_card"):
+        h_title, h_pres, h_aus = st.columns([2.6, 1.25, 1.25], vertical_alignment="center")
+        with h_title:
+            st.markdown(
+                f'<p class="asist-card-title">Profesores - {fecha_sel.strftime("%d/%m/%Y")}</p>',
+                unsafe_allow_html=True,
+            )
+        with h_pres:
+            if st.button("Todos Presentes", icon=":material/check:", width="stretch", key="btn_prof_all_pres"):
+                for p in profesores:
+                    borrador[p["id"]]["estado"] = "Presente"
+                st.session_state["asist_prof_ver"] = ver + 1
+                st.rerun()
+        with h_aus:
+            if st.button("Todos Ausentes", icon=":material/close:", width="stretch", key="btn_prof_all_aus"):
+                for p in profesores:
+                    borrador[p["id"]]["estado"] = "Ausente"
+                st.session_state["asist_prof_ver"] = ver + 1
+                st.rerun()
+
+        busqueda = st.text_input(
+            "Buscar profesor",
+            placeholder="Buscar profesor por nombre, teléfono o categoría...",
+            icon=":material/search:",
+            label_visibility="collapsed",
+            key="asist_prof_buscador",
+        )
+
+        st.markdown('<hr class="asist-row-sep">', unsafe_allow_html=True)
+
+        termino = (busqueda or "").strip().lower()
+        if termino:
+            filtrados = [
+                p for p in profesores
+                if termino in str(p.get("nombre", "")).lower()
+                or termino in str(p.get("telefono") or "").lower()
+                or termino in ", ".join(categorias_por_prof.get(p["id"], [])).lower()
+            ]
+        else:
+            filtrados = profesores
+
+        if not filtrados:
+            st.info("No se encontraron profesores que coincidan con la búsqueda.")
+        else:
+            for idx, p in enumerate(filtrados):
+                pid = p["id"]
+                nombre = p.get("nombre", "Sin Nombre")
+                cats_txt = ", ".join(categorias_por_prof.get(pid, [])) or "Sin categoría asignada"
+                tel = (p.get("telefono") or "").strip()
+                subtitulo = f"{cats_txt} · {tel}" if tel else cats_txt
+                ini = _iniciales(nombre)
+
+                col_p, col_est, col_obs = st.columns([3.3, 3.8, 2.3], vertical_alignment="center")
+                with col_p:
+                    st.markdown(
+                        f"""
+                        <div class="asist-player-cell">
+                            <div class="asist-avatar">{html_escape(ini)}</div>
+                            <div class="asist-player-text">
+                                <span class="asist-player-name">{html_escape(nombre)}</span>
+                                <span class="asist-prof-sub">{html_escape(subtitulo)}</span>
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                with col_est:
+                    seg_key = f"pseg_{ver}_{pid}"
+                    st.segmented_control(
+                        "Estado",
+                        options=_OPCIONES_ESTADO,
+                        default=borrador[pid]["estado"],
+                        required=True,
+                        label_visibility="collapsed",
+                        width="stretch",
+                        key=seg_key,
+                        on_change=_actualizar_estado_profesor,
+                        args=(pid, seg_key),
+                    )
+                with col_obs:
+                    obs_key = f"pobs_{ver}_{pid}"
+                    st.text_input(
+                        "Observación",
+                        value=borrador[pid]["obs"],
+                        placeholder="Observación (ej. Licencia, Reemplazo)...",
+                        label_visibility="collapsed",
+                        key=obs_key,
+                        on_change=_actualizar_obs_profesor,
+                        args=(pid, obs_key),
+                    )
+
+                if idx < len(filtrados) - 1:
+                    st.markdown('<hr class="asist-row-sep">', unsafe_allow_html=True)
+
+    f_left, f_right = st.columns([3, 1.3], vertical_alignment="center")
+    with f_left:
+        st.markdown(
+            f'<div class="asist-footer-count">Mostrando {len(filtrados)} de {total} profesores</div>',
+            unsafe_allow_html=True,
+        )
+    with f_right:
+        if st.button("Guardar Asistencia", icon=":material/save:", type="primary", width="stretch", key="btn_guardar_asist_prof"):
+            registros = [
+                {
+                    "profesor_id": p["id"],
+                    "estado": borrador[p["id"]]["estado"],
+                    "observacion": borrador[p["id"]]["obs"],
+                }
+                for p in profesores
+            ]
+            if guardar_asistencia_profesores(fecha_str, registros):
+                st.session_state.msg_asistencia_exito = (
+                    f"Asistencia de profesores del {fecha_sel.strftime('%d/%m/%Y')} guardada correctamente."
+                )
+                st.session_state.pop("asist_prof_ctx", None)
+                st.rerun()
+
+
+def _render_historial_profesores(categorias_por_prof: dict) -> None:
+    """Vista de historial mensual y resumen por profesor (solo Administrador)."""
+    with st.container(border=True):
+        st.subheader(":material/history: Historial Mensual de Profesores")
+
+        mes_actual = date.today().month
+        anio_actual = date.today().year
+        cf1, cf2 = st.columns(2)
+        with cf1:
+            mes_str = st.selectbox("Mes", MESES, index=mes_actual - 1, key="hist_prof_mes_sel")
+        with cf2:
+            anio_str = st.selectbox("Año", [anio_actual, anio_actual - 1], key="hist_prof_anio_sel")
+
+        mes_idx = MESES.index(mes_str) + 1
+        historial_mes = obtener_asistencia_profesores_general(mes=mes_idx, anio=int(anio_str))
+
+        if not historial_mes:
+            st.info("No hay registros de asistencia de profesores para el periodo seleccionado.")
+            return
+
+        profesores_unicos = sorted({h["profesor_nombre"] for h in historial_mes})
+        prof_filtro = st.selectbox(
+            "Filtrar por profesor",
+            options=profesores_unicos,
+            index=None,
+            placeholder="Todos los profesores...",
+            key="hist_prof_filtro",
+        )
+
+        if prof_filtro:
+            historial_mes = [h for h in historial_mes if h["profesor_nombre"] == prof_filtro]
+
+        if not historial_mes:
+            st.warning("No hay registros que coincidan con el filtro seleccionado.", icon=":material/warning:")
+            return
+
+    total_reg = len(historial_mes)
+    total_presentes = sum(1 for h in historial_mes if h.get("estado") == "Presente")
+    total_aus_just = total_reg - total_presentes
+    pct = round((total_presentes / total_reg) * 100) if total_reg else 0
+    _render_kpi_cards(
+        total_reg,
+        total_presentes,
+        total_aus_just,
+        pct,
+        label_total="Total Registros:",
+        label_aus="Ausentes / Justif.:",
+    )
+
+    # Construir resumen por profesor
+    resumen_map: dict[str, dict] = {}
+    for h in historial_mes:
+        pid = h.get("profesor_id", "")
+        nombre = h.get("profesor_nombre", "Desconocido")
+        item = resumen_map.setdefault(
+            pid or nombre,
+            {
+                "Profesor": nombre,
+                "Categorías": ", ".join(categorias_por_prof.get(pid, [])) or "Sin categoría",
+                "Días Registrados": 0,
+                "Presentes": 0,
+                "Ausentes": 0,
+                "Justificados": 0,
+            },
+        )
+        item["Días Registrados"] += 1
+        est = h.get("estado")
+        if est == "Presente":
+            item["Presentes"] += 1
+        elif est == "Justificado":
+            item["Justificados"] += 1
+        else:
+            item["Ausentes"] += 1
+
+    resumen_rows = []
+    for item in sorted(resumen_map.values(), key=lambda x: x["Profesor"].lower()):
+        tot = item["Días Registrados"]
+        item["% Asistencia"] = f"{round((item['Presentes'] / tot) * 100)}%" if tot else "0%"
+        resumen_rows.append(item)
+    df_resumen = pd.DataFrame(resumen_rows)
+
+    with st.container(border=True):
+        st.markdown("#### Resumen por Profesor")
+        st.dataframe(df_resumen, width="stretch", hide_index=True)
+
+    with st.container(border=True):
+        st.markdown("#### Detalle Diario")
+        filas_detalle = []
+        for h in historial_mes:
+            pid = h.get("profesor_id", "")
+            filas_detalle.append({
+                "Fecha": h.get("fecha", ""),
+                "Profesor": h.get("profesor_nombre", "Desconocido"),
+                "Categorías": ", ".join(categorias_por_prof.get(pid, [])) or "Sin categoría",
+                "Estado": h.get("estado", ""),
+                "Observación": h.get("observacion", ""),
+            })
+        df_detalle = pd.DataFrame(filas_detalle).sort_values(by=["Fecha", "Profesor"], ascending=[False, True])
+        if not df_detalle["Observación"].astype(str).str.strip().any():
+            df_mostrar = df_detalle.drop(columns=["Observación"])
+        else:
+            df_mostrar = df_detalle
+
+        st.dataframe(df_mostrar, width="stretch", hide_index=True)
+
+        excel_buffer = io.BytesIO()
+        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+            df_resumen.to_excel(writer, index=False, sheet_name="Resumen")
+            df_detalle.to_excel(writer, index=False, sheet_name="Detalle")
+
+        st.download_button(
+            label=":material/download: Descargar Asistencia de Profesores (Excel)",
+            data=excel_buffer.getvalue(),
+            file_name=f"Asistencia_Profesores_{mes_str}_{anio_str}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="secondary",
+            key="dl_asist_prof_excel",
+        )
+
+
+def _procesar_imagen_qr_profesor(
+    img_bytes: bytes,
+    fecha_sel: date,
+    profesores_map: dict,
+    asistencia_actual: dict,
+) -> None:
+    """Decodifica un QR de profesor y registra únicamente su asistencia como Presente."""
+    frame_hash = hashlib.sha256(img_bytes).hexdigest()
+    if st.session_state.get("qr_last_frame_hash") == frame_hash:
+        return
+    st.session_state["qr_last_frame_hash"] = frame_hash
+
+    texto_qr = decodificar_qr_imagen(img_bytes)
+    if not texto_qr:
+        st.session_state["qr_scan_feedback"] = (
+            "warning",
+            "No se detectó ningún código QR en la imagen. Acerca un poco más el QR con buena iluminación e intenta de nuevo.",
+        )
+        st.rerun()
+        return
+
+    res_val = validar_codigo_qr_profesor_detallado(texto_qr)
+    if not res_val["valido"]:
+        if res_val["motivo"] == "expirado":
+            st.session_state["qr_scan_feedback"] = (
+                "warning",
+                "Este código QR expiró (se renueva automáticamente cada 2 minutos). Pídele al profesor que muestre su QR actualizado.",
+            )
+        else:
+            st.session_state["qr_scan_feedback"] = (
+                "error",
+                "El código QR escaneado no pertenece a una credencial válida de Academia La Serena.",
+            )
+        st.rerun()
+        return
+
+    pid = res_val["profesor_id"]
+
+    prof = profesores_map.get(pid)
+    if not prof:
+        st.session_state["qr_scan_feedback"] = (
+            "error",
+            "El QR es válido, pero el profesor no se encuentra activo en el sistema.",
+        )
+        st.rerun()
+        return
+
+    nombre_prof = prof.get("nombre", "Profesor")
+    fecha_str = fecha_sel.strftime("%Y-%m-%d")
+    fecha_fmt = fecha_sel.strftime("%d/%m/%Y")
+
+    if asistencia_actual.get(pid) == "Presente":
+        st.session_state["qr_scan_feedback"] = (
+            "info",
+            f"**{nombre_prof}** ya estaba marcado como **Presente** para el {fecha_fmt}.",
+        )
+        st.rerun()
+        return
+
+    if registrar_asistencia_profesor_individual(fecha_str, pid, estado="Presente"):
+        st.session_state.pop("asist_prof_ctx", None)
+        st.session_state["qr_scan_feedback"] = (
+            "success",
+            f"Asistencia registrada: **{nombre_prof}** marcado como **Presente** ({fecha_fmt}).",
+        )
+        st.rerun()
+
+
+def _render_escanear_qr_profesores(profesores: list, categorias_por_prof: dict) -> None:
+    """Escáner QR para que el Administrador marque asistencia de profesores."""
+    c_fecha, c_reset = st.columns([1.6, 3.6], vertical_alignment="bottom")
+    with c_fecha:
+        fecha_sel = st.date_input(
+            "Fecha de asistencia",
+            value=date.today(),
+            format="DD/MM/YYYY",
+            key="qr_prof_fecha_sel",
+        )
+
+    fecha_str = fecha_sel.strftime("%Y-%m-%d")
+    profesores_map = {p["id"]: p for p in profesores}
+    registros_dia = obtener_asistencia_profesores(fecha_str)
+    estado_por_prof = {r["profesor_id"]: r.get("estado") for r in registros_dia}
+
+    feedback = st.session_state.pop("qr_scan_feedback", None)
+    if feedback:
+        tipo, msg = feedback
+        if tipo == "success":
+            st.success(msg, icon=":material/check_circle:")
+        elif tipo == "info":
+            st.info(msg, icon=":material/info:")
+        elif tipo == "warning":
+            st.warning(msg, icon=":material/qr_code_scanner:")
+        else:
+            st.error(msg, icon=":material/error:")
+
+    cam_ver = st.session_state.get("qr_cam_ver", 0)
+
+    with c_reset:
+        if st.button(
+            "Escanear siguiente profesor",
+            icon=":material/qr_code_scanner:",
+            type="secondary",
+            key="btn_qr_siguiente",
+        ):
+            st.session_state["qr_cam_ver"] = cam_ver + 1
+            st.session_state.pop("qr_last_frame_hash", None)
+            st.rerun()
+
+    col_cam, col_estado = st.columns([1.3, 1.0], gap="medium")
+
+    with col_cam:
+        with st.container(border=True):
+            st.markdown("#### :material/qr_code_scanner: Escanear Credencial QR")
+            st.caption("Apunta la cámara al QR del profesor y pulsa el botón para capturar. Su asistencia quedará marcada como Presente.")
+
+            foto_cam = st.camera_input(
+                "Cámara QR",
+                label_visibility="collapsed",
+                key=f"qr_cam_prof_{cam_ver}",
+            )
+            if foto_cam is not None:
+                _procesar_imagen_qr_profesor(foto_cam.getvalue(), fecha_sel, profesores_map, estado_por_prof)
+
+            with st.expander("¿Prefieres subir una imagen del QR?", expanded=False):
+                img_subida = st.file_uploader(
+                    "Subir imagen QR (PNG, JPG, WEBP)",
+                    type=["png", "jpg", "jpeg", "webp"],
+                    key=f"qr_upload_prof_{cam_ver}",
+                )
+                if img_subida is not None:
+                    _procesar_imagen_qr_profesor(img_subida.getvalue(), fecha_sel, profesores_map, estado_por_prof)
+
+    with col_estado:
+        with st.container(border=True):
+            total_p = len(profesores)
+            presentes_p = sum(1 for p in profesores if estado_por_prof.get(p["id"]) == "Presente")
+            st.markdown(f"#### :material/fact_check: Estado del {fecha_sel.strftime('%d/%m/%Y')}")
+            st.caption(f"**{presentes_p} de {total_p}** profesores marcados como Presente")
+
+            for p in profesores:
+                pid = p["id"]
+                est = estado_por_prof.get(pid)
+                if est == "Presente":
+                    badge = ":green[**Presente**]"
+                    ico = ":material/check_circle:"
+                elif est == "Justificado":
+                    badge = ":orange[**Justificado**]"
+                    ico = ":material/info:"
+                elif est == "Ausente":
+                    badge = ":red[**Ausente**]"
+                    ico = ":material/cancel:"
+                else:
+                    badge = ":gray[Sin registrar]"
+                    ico = ":material/radio_button_unchecked:"
+                st.markdown(f"{ico} {p.get('nombre', 'Sin Nombre')} — {badge}")
+
+        st.info(
+            "Por seguridad, el código QR de cada profesor cambia automáticamente cada **2 minutos**. "
+            "Cada profesor lo encuentra en su menú lateral en **Mi QR**.",
+            icon=":material/verified_user:",
+        )
+
+
+_SVG_RELOJ = (
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+    'stroke-linecap="round" stroke-linejoin="round">'
+    '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>'
+)
+
+_MI_QR_CSS = """
+<style>
+.mi-qr-wrap {
+    display: flex;
+    justify-content: center;
+    padding: 8px 0 18px 0;
+}
+.mi-qr-card {
+    width: 100%;
+    max-width: 440px;
+    background: #FFFFFF;
+    border-radius: 20px;
+    border: 1px solid #E5E7EB;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.08), 0 2px 8px rgba(0, 0, 0, 0.04);
+    padding: 28px 28px 22px 28px;
+    text-align: center;
+    box-sizing: border-box;
+}
+.mi-qr-name {
+    font-size: 24px;
+    font-weight: 800;
+    color: #111827;
+    line-height: 1.25;
+    margin: 0 0 10px 0;
+    word-break: break-word;
+}
+.mi-qr-pill {
+    display: inline-block;
+    background: #F1F3F6;
+    color: #374151;
+    border-radius: 999px;
+    padding: 5px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    margin: 0 0 14px 0;
+    line-height: 1.35;
+}
+.mi-qr-desc {
+    font-size: 13.5px;
+    color: #4B5563;
+    line-height: 1.5;
+    margin: 0 auto 20px auto;
+    max-width: 340px;
+}
+.mi-qr-frame {
+    background: #FFFFFF;
+    border: 1.5px solid #E2E5EB;
+    border-radius: 16px;
+    padding: 18px;
+    margin: 0 auto 18px auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+}
+.mi-qr-img {
+    display: block;
+    width: 100%;
+    max-width: 300px;
+    height: auto;
+    aspect-ratio: 1 / 1;
+    image-rendering: pixelated;
+}
+.mi-qr-bar-track {
+    width: 100%;
+    height: 8px;
+    background: #E5E7EB;
+    border-radius: 999px;
+    overflow: hidden;
+    margin: 0 0 12px 0;
+}
+.mi-qr-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #991B1B 0%, #C8102E 100%);
+    transition: width 0.5s linear;
+}
+.mi-qr-timer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 7px;
+    font-size: 13px;
+    color: #4B5563;
+    font-weight: 500;
+}
+.mi-qr-timer svg {
+    width: 16px;
+    height: 16px;
+    color: #6B7280;
+    flex-shrink: 0;
+}
+.mi-qr-timer strong {
+    color: #111827;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.mi-qr-live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #22C55E;
+    box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
+    flex-shrink: 0;
+}
+
+/* Optimización móvil: tarjeta sin desperdicio de espacio y QR grande y nítido que cabe en 1 pantalla */
+@media (max-width: 640px) {
+    .mi-qr-wrap {
+        padding: 0 0 8px 0;
+    }
+    .mi-qr-card {
+        max-width: 100%;
+        border-radius: 18px;
+        padding: 18px 14px 16px 14px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+    }
+    .mi-qr-name {
+        font-size: 19px;
+        margin-bottom: 6px;
+    }
+    .mi-qr-pill {
+        font-size: 11.5px;
+        padding: 4px 11px;
+        margin-bottom: 8px;
+    }
+    .mi-qr-desc {
+        font-size: 12px;
+        margin-bottom: 12px;
+    }
+    .mi-qr-frame {
+        padding: 12px;
+        border-radius: 14px;
+        margin-bottom: 12px;
+    }
+    .mi-qr-img {
+        max-width: min(74vw, 310px);
+    }
+    .mi-qr-bar-track {
+        margin-bottom: 10px;
+    }
+    .mi-qr-timer {
+        justify-content: center;
+        font-size: 12px;
+    }
+}
+</style>
+"""
+
+
+@st.fragment(run_every="2s")
+def _render_qr_dinamico_fragment(pid: str, nombre: str, cats_txt: str) -> None:
+    """Fragmento auto-actualizable que muestra la tarjeta QR limpia y la renueva cada 2 minutos."""
+    restante = segundos_restantes_qr()
+    mins, segs = divmod(restante, 60)
+    pct = max(0, min(100, round((restante / QR_INTERVALO_SEG) * 100, 1)))
+    png_bytes = generar_qr_puro_png(pid)
+    qr_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+    st.markdown(
+        f"""
+        <div class="mi-qr-wrap">
+            <div class="mi-qr-card">
+                <h2 class="mi-qr-name">{html_escape(nombre)}</h2>
+                <div class="mi-qr-pill">Categorías asignadas: {html_escape(cats_txt)}</div>
+                <p class="mi-qr-desc">
+                    Muestra este código al llegar para registrar tu asistencia. Se renueva automáticamente.
+                </p>
+                <div class="mi-qr-frame">
+                    <img class="mi-qr-img" src="data:image/png;base64,{qr_b64}" alt="Código QR de asistencia">
+                </div>
+                <div class="mi-qr-bar-track">
+                    <div class="mi-qr-bar-fill" style="width: {pct}%;"></div>
+                </div>
+                <div class="mi-qr-timer">
+                    <span class="mi-qr-live-dot"></span>
+                    {_SVG_RELOJ}
+                    <span>Se renueva automáticamente en <strong>{mins:02d}:{segs:02d}</strong></span>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_mi_qr_page() -> None:
+    """Apartado dedicado del Profesor: muestra su código QR dinámico (rota cada 2 minutos)."""
+    user = st.session_state.user
+    if user.get("rol") != "Profesor":
+        st.error("Este apartado es exclusivo para profesores.", icon=":material/error:")
+        return
+
+    st.markdown(_MI_QR_CSS, unsafe_allow_html=True)
+    st.title(":material/qr_code_2: Mi QR de Asistencia")
+
+    pid = user.get("id")
+    nombre = user.get("nombre", "Profesor")
+    categorias = obtener_categorias()
+    cats = [c.get("nombre", "") for c in categorias if c.get("profesor_id") == pid]
+    cats_txt = ", ".join(cats) if cats else "Sin categoría asignada"
+
+    _render_qr_dinamico_fragment(pid, nombre, cats_txt)
+
+
+def _render_asistencia_profesores(categorias: list) -> None:
+    """Sección exclusiva para Administradores: asistencia diaria, escaneo QR e historial de profesores."""
+    if st.session_state.user.get("rol") != "Administrador":
+        st.error("Solo el Administrador puede acceder al control de asistencia de profesores.", icon=":material/error:")
+        return
+
+    if not asistencia_profesores_habilitada():
+        st.warning(
+            "Para activar el control de asistencia de profesores, ejecuta primero la migración "
+            "`supabase/migrations/20261201_asistencia_profesores.sql` en el SQL Editor de Supabase.",
+            icon=":material/database:",
+        )
+        ruta_sql = Path(__file__).resolve().parent.parent / "supabase" / "migrations" / "20261201_asistencia_profesores.sql"
+        if ruta_sql.exists():
+            with st.expander("Ver SQL de la migración para copiar y ejecutar en Supabase"):
+                st.code(ruta_sql.read_text(encoding="utf-8"), language="sql")
+        if st.button("Ya ejecuté la migración · Verificar", icon=":material/refresh:", type="primary", key="btn_retry_asist_prof"):
+            asistencia_profesores_habilitada.clear()
+            st.rerun()
+        return
+
+    profesores = sorted(obtener_profesores(), key=lambda x: x.get("nombre", "").lower())
+    if not profesores:
+        st.info("No hay profesores registrados en el sistema. Crea cuentas de profesores en 'Administración'.")
+        return
+
+    categorias_por_prof: dict[str, list[str]] = {}
+    for c in categorias:
+        pid = c.get("profesor_id")
+        if pid:
+            categorias_por_prof.setdefault(pid, []).append(c.get("nombre", ""))
+
+    subvista = st.segmented_control(
+        "Subvista Profesores",
+        options=["Registrar Asistencia", "Escanear QR", "Historial de Profesores"],
+        default="Registrar Asistencia",
+        required=True,
+        label_visibility="collapsed",
+        key="asist_prof_subvista",
+    )
+
+    if subvista == "Escanear QR":
+        _render_escanear_qr_profesores(profesores, categorias_por_prof)
+    elif subvista == "Historial de Profesores":
+        _render_historial_profesores(categorias_por_prof)
+    else:
+        _render_tomar_asistencia_profesores(profesores, categorias_por_prof)
+
+
 def render_asistencia() -> None:
     """Modulo: toma de asistencia por fecha y categoria (Administrador y Profesor)."""
     if not verificar_permisos("Control de Asistencia"):
@@ -790,19 +1613,29 @@ def render_asistencia() -> None:
         del st.session_state.msg_asistencia_exito
 
     categorias = obtener_categorias()
-    if not categorias:
-        st.warning("No hay categorías creadas. Ve a 'Categorías' para crear una.")
-        return
+    rol = st.session_state.user.get("rol")
+
+    opciones_vista = ["Tomar Asistencia", "Historial de Asistencia"]
+    if rol == "Administrador":
+        opciones_vista.append("Asistencia Profesores")
 
     # Selector de vista persistente: evita volver a 'Tomar Asistencia' al filtrar en Historial
     vista = st.segmented_control(
         "Vista",
-        options=["Tomar Asistencia", "Historial de Asistencia"],
+        options=opciones_vista,
         default="Tomar Asistencia",
         required=True,
         label_visibility="collapsed",
         key="asistencia_vista",
     )
+
+    if vista == "Asistencia Profesores":
+        _render_asistencia_profesores(categorias)
+        return
+
+    if not categorias:
+        st.warning("No hay categorías creadas. Ve a 'Categorías' para crear una.")
+        return
 
     if vista == "Historial de Asistencia":
         _render_historial_asistencia(categorias)
