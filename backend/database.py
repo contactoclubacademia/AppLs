@@ -123,7 +123,12 @@ def guardar_jugador(datos_completos: dict) -> bool:
             
         # 2. Guardar el jugador
         datos_completos["apoderado_id"] = res_apo.data[0]["id"]
-        get_supabase().table("dim_jugador").insert(datos_completos).execute()
+        res_jug = get_supabase().table("dim_jugador").insert(datos_completos).execute()
+
+        # 3. Todo jugador nuevo nace debiendo la matricula
+        if res_jug.data:
+            from backend.cobros import asegurar_cargo_matricula
+            asegurar_cargo_matricula(res_jug.data[0]["id"])
         return True
     except Exception as e:
         logger.error(f"Error al guardar jugador: {e}")
@@ -642,22 +647,39 @@ def obtener_mi_asistencia_profesor(
 # =============================================================================
 
 def guardar_pago(pago_data: dict) -> bool:
+    """Registra un pago.
+
+    El periodo del pago debe coincidir con el del cargo que salda, porque la
+    vista v_estado_cargos cruza ambos hechos por (jugador, concepto, periodo).
+    Para la matricula, que es un cobro unico sin mes, se usa el miembro
+    "No aplica" de dim_tiempo.
+    """
     try:
         from backend.utils import MESES
+        from backend.cobros import CONCEPTO_MATRICULA, PERIODO_NO_APLICA
         pago_data = pago_data.copy()
-        
+
         fecha_str = pago_data.pop("fecha_pago")
         pago_data["fk_tiempo_pago"] = _fecha_to_fk_tiempo(fecha_str)
-        
-        mes = pago_data.pop("mes_correspondiente")
-        anio = pago_data.pop("anio_correspondiente")
-        idx_mes = MESES.index(mes) + 1
-        pago_data["fk_tiempo_periodo"] = int(f"{anio}{idx_mes:02d}01")
-        
+
+        concepto_id = int(pago_data.get("concepto_id", 1))
+        pago_data["concepto_id"] = concepto_id
+
+        mes = pago_data.pop("mes_correspondiente", None)
+        anio = pago_data.pop("anio_correspondiente", None)
+        if concepto_id == CONCEPTO_MATRICULA:
+            pago_data["fk_tiempo_periodo"] = PERIODO_NO_APLICA
+        else:
+            idx_mes = MESES.index(mes) + 1
+            pago_data["fk_tiempo_periodo"] = int(f"{anio}{idx_mes:02d}01")
+
         _asegurar_fk_tiempo(pago_data["fk_tiempo_pago"])
         _asegurar_fk_tiempo(pago_data["fk_tiempo_periodo"])
-        
+
         get_supabase().table("fact_pagos").insert(pago_data).execute()
+
+        from backend.cobros import limpiar_cache_cobros
+        limpiar_cache_cobros()
         return True
     except Exception as e:
         logger.error(f"Error al guardar pago: {e}")
@@ -750,73 +772,33 @@ def obtener_pagos(mes: Optional[str] = None, anio: Optional[str] = None) -> list
         st.error("No se pudieron cargar los pagos. Intenta recargar la página.")
         return []
 
-@user_cached(ttl=60)
 def obtener_estado_pagos_mes(mes: int, anio: int) -> list:
-    """Retorna todos los jugadores activos con el monto total pagado en el mes/año indicado.
+    """Estado de la mensualidad del periodo, leido de v_estado_cargos.
 
-    Permite al llamador determinar:
-      - Sin pago:      total_pagado == 0
-      - Abono parcial: 0 < total_pagado < monto_mensualidad
-      - Al día:        total_pagado >= monto_mensualidad
+    Antes esta funcion sumaba los pagos del mes y dejaba que la pagina los
+    clasificara comparando contra un monto escrito a mano. Eso hacia que al
+    cambiar el precio se reevaluaran tambien los meses ya cerrados. Ahora cada
+    cargo trae su propio monto congelado y su estado ya calculado.
 
-    Args:
-        mes:  Número de mes (1-12)
-        anio: Año (ej: 2026)
-    Returns:
-        Lista de dicts ordenada por categoría, cada uno con:
-        jugador_id, jugador_nombre, jugador_rut, categoria,
-        apoderado_nombre, apoderado_telefono, apoderado_rut, total_pagado.
+    Devuelve solo los jugadores que TIENEN cargo del periodo: no se puede ser
+    moroso de un mes que nunca se emitio. Si la lista sale vacia, hay que
+    generar los cargos de ese mes.
+
+    Cada dict trae: jugador_id, jugador_nombre, jugador_rut, categoria,
+    apoderado_nombre, apoderado_telefono, apoderado_rut, monto, pagado, saldo,
+    estado ('pagado' | 'parcial' | 'pendiente') y total_pagado (alias de
+    pagado, por compatibilidad).
     """
-    try:
-        # 1. Pagos del mes: jugador_id → suma de montos abonados
-        fk_tiempo_periodo = int(f"{anio}{mes:02d}01")
-        res_pagos = (
-            get_supabase()
-            .table("fact_pagos")
-            .select("jugador_id, monto")
-            .eq("fk_tiempo_periodo", fk_tiempo_periodo)
-            .execute()
-        )
-        pagos_por_jugador: dict = {}
-        for p in (res_pagos.data or []):
-            jid = p["jugador_id"]
-            pagos_por_jugador[jid] = pagos_por_jugador.get(jid, 0.0) + float(p["monto"])
+    from backend.cobros import (
+        CONCEPTO_MENSUALIDAD,
+        obtener_estado_cobros,
+        periodo_de,
+    )
+    filas = obtener_estado_cobros(CONCEPTO_MENSUALIDAD, periodo_de(anio, mes))
+    for f in filas:
+        f["total_pagado"] = f["pagado"]
+    return filas
 
-        # 2. Todos los jugadores activos con datos de apoderado y categoría
-        res_jug = (
-            get_supabase()
-            .table("dim_jugador")
-            .select(
-                "id, nombre, rut, categoria_id, "
-                "dim_apoderado(nombre, telefono, rut), "
-                "dim_categoria(nombre)"
-            )
-            .eq("estado", "Activo")
-            .execute()
-        )
-
-        resultado = []
-        for j in (res_jug.data or []):
-            if not j.get("categoria_id"):
-                continue
-            apo = j.get("dim_apoderado") or {}
-            cat = j.get("dim_categoria") or {}
-            resultado.append({
-                "jugador_id":         j["id"],
-                "jugador_nombre":     j.get("nombre", ""),
-                "jugador_rut":        j.get("rut", ""),
-                "categoria":          cat.get("nombre", "Sin Categoría"),
-                "apoderado_nombre":   apo.get("nombre", "Sin apoderado"),
-                "apoderado_telefono": apo.get("telefono", ""),
-                "apoderado_rut":      apo.get("rut", ""),
-                "total_pagado":       pagos_por_jugador.get(j["id"], 0.0),
-            })
-
-        return sorted(resultado, key=lambda x: x["categoria"])
-    except Exception as e:
-        logger.error(f"Error al obtener estado de pagos del mes: {e}")
-        st.error("No se pudo cargar el estado de pagos. Intenta recargar la pagina.")
-        return []
 
 # =============================================================================
 # AUTENTICACIÓN SUPABASE (OAuth / Email)
@@ -1403,7 +1385,8 @@ def aprobar_comprobante(comprobante_id: str, datos_pago: dict) -> bool:
         # Limpiar caché
         obtener_comprobantes_pendientes_admin.clear()
         obtener_pagos.clear()
-        obtener_estado_pagos_mes.clear()
+        from backend.cobros import limpiar_cache_cobros
+        limpiar_cache_cobros()
         return True
     except Exception as e:
         logger.error(f"Error al aprobar comprobante: {e}")

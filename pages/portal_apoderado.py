@@ -23,6 +23,10 @@ from backend.database import (
     guardar_comprobante_pendiente,
     obtener_horarios_categoria
 )
+from backend.cobros import (CONCEPTO_MATRICULA, CONCEPTO_MENSUALIDAD,
+                            PERIODO_NO_APLICA, matricula_pagada,
+                            obtener_cargos_jugador, obtener_entregas_uniforme,
+                            periodo_de)
 from backend.utils import MESES
 
 
@@ -405,36 +409,45 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
     anio_actual = date.today().year
     mes_actual  = date.today().month
 
-    # Construir mapa mes→estado para el jugador agrupando por mes y sumando montos
-    pagos_agrupados = {}
-    for p in pagos_jug:
-        key = (p["mes_nombre"], p["anio"])
-        pagos_agrupados[key] = pagos_agrupados.get(key, 0.0) + float(p["monto"])
-
     pendiente_set = {(_mes_nombre(c["mes"]), c["anio"]) for c in comp_jug if c["estado"] == "pendiente"}
     rechazado_map = {(_mes_nombre(c["mes"]), c["anio"]): c for c in comp_jug if c["estado"] == "rechazado"}
 
-    VALOR_MENSUALIDAD = 30000.0  # Valor base de la mensualidad (coincide con defecto de admin)
+    # Los cargos del jugador traen su propio monto congelado y su estado ya
+    # calculado por la base. Antes aqui habia un 30000 escrito a mano que podia
+    # contradecir lo que veia el administrador.
+    cargos = obtener_cargos_jugador(jugador["id"])
+    cargos_por_periodo = {c["fk_tiempo_periodo"]: c for c in cargos
+                          if c["concepto_id"] == CONCEPTO_MENSUALIDAD}
+    cargo_matricula = next((c for c in cargos
+                            if c["concepto_id"] == CONCEPTO_MATRICULA), None)
+
+    # ---------- Matricula y uniforme ----------
+    _render_matricula_uniforme(jugador, cargo_matricula)
 
     with st.container(border=True):
         st.markdown("#### Estado de pagos — año actual")
         celdas = []
         for idx, mes_name in enumerate(MESES):
             key = (mes_name, anio_actual)
-            total_mes = pagos_agrupados.get(key, 0.0)
 
+            # El estado lo decide el cargo de ese mes, con su monto congelado.
+            # Si la academia no emitio cargo para ese mes, no hay nada que deber.
+            cargo_mes = cargos_por_periodo.get(periodo_de(anio_actual, idx + 1))
             monto_txt = ""
-            if total_mes >= VALOR_MENSUALIDAD:
+            if cargo_mes is not None and cargo_mes["estado"] == "pagado":
                 clase, estado = "pagado", "Pagado"
-            elif total_mes > 0:
+            elif cargo_mes is not None and cargo_mes["estado"] == "parcial":
                 clase, estado = "abono", "Abono"
-                monto_txt = f"${total_mes:,.0f}"
+                monto_txt = f"${float(cargo_mes['pagado']):,.0f} de ${float(cargo_mes['monto']):,.0f}"
             elif key in pendiente_set:
                 clase, estado = "revision", "En revisión"
             elif key in rechazado_map:
                 clase, estado = "rechazado", "Rechazado"
-            elif idx + 1 <= mes_actual:
+            elif cargo_mes is not None:
                 clase, estado = "impago", "Sin pagar"
+                monto_txt = f"${float(cargo_mes['monto']):,.0f}"
+            elif idx + 1 <= mes_actual:
+                clase, estado = "futuro", "Sin cobro"
             else:
                 clase, estado = "futuro", "Pendiente"
 
@@ -474,8 +487,10 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
     if comp_jug:
         st.markdown("#### Comprobantes enviados")
         for c in comp_jug:
+            etiqueta = ("Matrícula" if c.get("concepto_id") == CONCEPTO_MATRICULA
+                        else f"{_mes_nombre(c['mes'])} {c['anio']}")
             with st.expander(
-                f"{_mes_nombre(c['mes'])} {c['anio']} — "
+                f"{etiqueta} — "
                 f"${c.get('monto_extraido') or '?'} — "
                 f"{c.get('estado', '').capitalize()}",
                 expanded=False
@@ -502,6 +517,56 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
                 f"${p['monto']:,.0f} — {p['metodo_pago'] or 'Sin método'} — "
                 f"Pagado el {p['fecha_pago']}"
             )
+
+
+def _render_matricula_uniforme(jugador: dict, cargo_matricula) -> None:
+    """Tarjeta con el estado de la matrícula y del uniforme.
+
+    El derecho al uniforme no se guarda en ninguna parte: se deriva de tener
+    la matrícula saldada, así no puede contradecir a lo que ve la academia.
+    """
+    entregas = obtener_entregas_uniforme()
+    entregado_el = entregas.get(jugador["id"])
+
+    with st.container(border=True):
+        st.markdown("#### Matrícula y uniforme")
+        c1, c2 = st.columns(2)
+
+        with c1:
+            if cargo_matricula is None:
+                st.markdown("**Matrícula**")
+                st.caption("Sin matrícula registrada. Consulta con la academia.")
+            elif cargo_matricula["estado"] == "pagado":
+                st.success(
+                    f"**Matrícula pagada** — ${float(cargo_matricula['monto']):,.0f}",
+                    icon=":material/check_circle:",
+                )
+            elif cargo_matricula["estado"] == "parcial":
+                st.warning(
+                    f"**Matrícula con abono** — ${float(cargo_matricula['pagado']):,.0f} "
+                    f"de ${float(cargo_matricula['monto']):,.0f}. "
+                    f"Falta ${float(cargo_matricula['saldo']):,.0f}.",
+                    icon=":material/payments:",
+                )
+            else:
+                st.error(
+                    f"**Matrícula pendiente** — ${float(cargo_matricula['monto']):,.0f}",
+                    icon=":material/error:",
+                )
+
+        with c2:
+            if entregado_el:
+                st.success(f"**Uniforme entregado** el {entregado_el}",
+                           icon=":material/checkroom:")
+            elif cargo_matricula is not None and cargo_matricula["estado"] == "pagado":
+                st.info(
+                    "**Tienes derecho al uniforme.** Puedes retirarlo en la academia.",
+                    icon=":material/redeem:",
+                )
+            else:
+                st.caption(
+                    "El uniforme se entrega una vez pagada la matrícula completa."
+                )
 
 
 def _render_form_comprobante(apoderado_id: str, jugador: dict) -> None:
@@ -570,22 +635,38 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict) -> None:
             else:
                 st.info("No se pudieron extraer datos automáticamente. Completa los campos manualmente.", icon=":material/info:")
 
-        c1, c2 = st.columns(2)
-        with c1:
-            mes_sel = st.selectbox(
-                "Mes a pagar *",
-                MESES,
-                index=mes_actual - 1,
-                key="comp_mes"
-            )
-        with c2:
-            anio_sel = st.number_input(
-                "Año *",
-                min_value=2020,
-                max_value=anio_actual + 1,
-                value=anio_actual,
-                key="comp_anio"
-            )
+        concepto_comp = st.radio(
+            "¿Qué estás pagando? *",
+            [CONCEPTO_MENSUALIDAD, CONCEPTO_MATRICULA],
+            format_func=lambda c: "Mensualidad" if c == CONCEPTO_MENSUALIDAD else "Matrícula",
+            horizontal=True,
+            key="comp_concepto",
+        )
+
+        if concepto_comp == CONCEPTO_MATRICULA:
+            # La matricula es un pago unico y no corresponde a ningun mes. Se
+            # guarda el periodo actual solo porque la tabla lo exige; quien
+            # distingue el cobro es el concepto.
+            st.caption("La matrícula es un pago único, no corresponde a un mes.")
+            mes_sel = MESES[mes_actual - 1]
+            anio_sel = anio_actual
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                mes_sel = st.selectbox(
+                    "Mes a pagar *",
+                    MESES,
+                    index=mes_actual - 1,
+                    key="comp_mes"
+                )
+            with c2:
+                anio_sel = st.number_input(
+                    "Año *",
+                    min_value=2020,
+                    max_value=anio_actual + 1,
+                    value=anio_actual,
+                    key="comp_anio"
+                )
 
         st.markdown("##### Detalles del pago")
         c3, c4 = st.columns(2)
@@ -638,6 +719,7 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict) -> None:
                     "jugador_id":    jugador["id"],
                     "mes":           mes_num,
                     "anio":          int(anio_sel),
+                    "concepto_id":   concepto_comp,
                     "monto_extraido": monto_num,
                     "banco_extraido": banco_inp.strip() or None,
                     "fecha_extraido": fecha_dt,
