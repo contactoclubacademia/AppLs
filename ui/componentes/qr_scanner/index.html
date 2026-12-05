@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Escaner QR</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: 'Poppins', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    color: #1F2937;
+    background: transparent;
+  }
+  #marco {
+    position: relative;
+    width: 100%;
+    border-radius: 14px;
+    overflow: hidden;
+    background: #111827;
+    aspect-ratio: 4 / 3;
+  }
+  video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  /* Mira de puntería: cuadro central con esquinas rojas */
+  #mira {
+    position: absolute; inset: 0; pointer-events: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #cuadro {
+    width: 62%; aspect-ratio: 1 / 1; position: relative;
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.38);
+    border-radius: 12px;
+  }
+  #cuadro span {
+    position: absolute; width: 26px; height: 26px;
+    border: 3px solid #FF5A6E;
+  }
+  #cuadro span:nth-child(1) { top: -2px; left: -2px; border-right: 0; border-bottom: 0; border-top-left-radius: 10px; }
+  #cuadro span:nth-child(2) { top: -2px; right: -2px; border-left: 0; border-bottom: 0; border-top-right-radius: 10px; }
+  #cuadro span:nth-child(3) { bottom: -2px; left: -2px; border-right: 0; border-top: 0; border-bottom-left-radius: 10px; }
+  #cuadro span:nth-child(4) { bottom: -2px; right: -2px; border-left: 0; border-top: 0; border-bottom-right-radius: 10px; }
+  #cuadro.ok span { border-color: #34D399; }
+
+  #estado {
+    margin-top: 10px; font-size: 13.5px; line-height: 1.45;
+    display: flex; align-items: center; gap: 8px; min-height: 22px;
+  }
+  #punto {
+    width: 9px; height: 9px; border-radius: 50%; background: #9CA3AF; flex-shrink: 0;
+  }
+  #punto.buscando { background: #D97706; animation: late 1.1s ease-in-out infinite; }
+  #punto.listo    { background: #16A34A; }
+  #punto.error    { background: #DC2626; }
+  @keyframes late { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
+
+  #aviso {
+    display: none; margin-top: 10px; padding: 12px 14px;
+    border-radius: 12px; background: #FEF2F2; border: 1px solid #FCA5A5;
+    color: #7F1D1D; font-size: 13px; line-height: 1.5;
+  }
+  #aviso b { color: #7F1D1D; }
+  #aviso code {
+    background: #FFE4E6; padding: 1px 5px; border-radius: 5px;
+    font-size: 12px; word-break: break-all;
+  }
+  .barra { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  button {
+    font: inherit; font-size: 13.5px; font-weight: 600;
+    padding: 9px 14px; min-height: 42px; border-radius: 10px;
+    border: 1.5px solid #D1D5DB; background: #FFFFFF; color: #1F2937;
+    cursor: pointer; flex: 1 1 auto;
+  }
+  button:hover { border-color: #C8102E; color: #C8102E; }
+  select {
+    font: inherit; font-size: 13.5px; padding: 9px 10px; min-height: 42px;
+    border-radius: 10px; border: 1.5px solid #D1D5DB; background: #FFFFFF;
+    flex: 1 1 100%;
+  }
+</style>
+</head>
+<body>
+  <div id="marco">
+    <video id="video" playsinline muted autoplay></video>
+    <div id="mira"><div id="cuadro"><span></span><span></span><span></span><span></span></div></div>
+  </div>
+
+  <div id="estado"><span id="punto"></span><span id="texto">Iniciando cámara…</span></div>
+  <div class="barra" id="barra"></div>
+  <div id="aviso"></div>
+
+<script src="jsQR.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ---- Puente con Streamlit (protocolo postMessage de componentes) ----
+  function aStreamlit(type, extra) {
+    window.parent.postMessage(
+      Object.assign({ isStreamlitMessage: true, type: type }, extra || {}), "*");
+  }
+  function listo()            { aStreamlit("streamlit:componentReady", { apiVersion: 1 }); }
+  function alto(h)            { aStreamlit("streamlit:setFrameHeight", { height: h }); }
+  function valor(v)           { aStreamlit("streamlit:setComponentValue", { value: v, dataType: "json" }); }
+
+  function ajustarAlto() { alto(document.body.scrollHeight + 8); }
+
+  var video   = document.getElementById("video");
+  var texto   = document.getElementById("texto");
+  var punto   = document.getElementById("punto");
+  var aviso   = document.getElementById("aviso");
+  var barra   = document.getElementById("barra");
+  var cuadro  = document.getElementById("cuadro");
+  var lienzo  = document.createElement("canvas");
+  var ctx     = lienzo.getContext("2d", { willReadFrequently: true });
+
+  var stream = null, buscando = false, ultimoTexto = null, ultimoEnvio = 0;
+
+  function di(msg, clase) {
+    texto.textContent = msg;
+    punto.className = clase || "";
+  }
+  function fallo(titulo, cuerpo) {
+    di(titulo, "error");
+    aviso.style.display = "block";
+    aviso.innerHTML = cuerpo;
+    ajustarAlto();
+  }
+
+  // ---- Arranque de camara: SIEMPRE la trasera si existe ----
+  // facingMode "environment" es la camara que apunta hacia afuera (la que
+  // sirve para leer la credencial de otra persona), no la de selfie.
+  function arrancar(deviceId) {
+    if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+
+    if (!window.isSecureContext) {
+      fallo("La cámara no está disponible por http",
+        "El navegador sólo entrega la cámara en páginas <b>https</b> (o en " +
+        "<code>localhost</code>). Esta página se abrió por <code>" +
+        location.protocol + "//" + location.hostname + "</code>, así que la " +
+        "bloquea antes de pedir permiso.<br><br>Mientras tanto usa el botón " +
+        "de <b>subir foto del QR</b> que está debajo: en el teléfono abre la " +
+        "cámara trasera y funciona igual.");
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      fallo("Este navegador no permite usar la cámara",
+        "Prueba con Chrome o Safari actualizados, o usa el botón de subir foto del QR.");
+      return;
+    }
+
+    var restricciones = deviceId
+      ? { video: { deviceId: { exact: deviceId } } }
+      : { video: { facingMode: { ideal: "environment" },
+                   width: { ideal: 1280 }, height: { ideal: 960 } } };
+
+    di("Iniciando cámara…", "buscando");
+    navigator.mediaDevices.getUserMedia(restricciones).then(function (s) {
+      stream = s;
+      video.srcObject = s;
+      aviso.style.display = "none";
+      return video.play();
+    }).then(function () {
+      di("Buscando QR… apunta al código", "buscando");
+      listarCamaras();
+      if (!buscando) { buscando = true; requestAnimationFrame(escanear); }
+      ajustarAlto();
+    }).catch(function (e) {
+      var n = e && e.name;
+      if (n === "NotAllowedError") {
+        fallo("Permiso de cámara denegado",
+          "Toca el candado de la barra de direcciones y permite la cámara para este sitio, luego pulsa <b>Reintentar</b>.");
+      } else if (n === "NotFoundError" || n === "OverconstrainedError") {
+        fallo("No se encontró una cámara trasera",
+          "Elige otra cámara en la lista de abajo, o usa el botón de subir foto del QR.");
+        listarCamaras();
+      } else {
+        fallo("No se pudo abrir la cámara", "Detalle: <code>" + (n || e) + "</code>");
+      }
+      botonReintentar();
+    });
+  }
+
+  function botonReintentar() {
+    if (document.getElementById("reintentar")) return;
+    var b = document.createElement("button");
+    b.id = "reintentar";
+    b.textContent = "Reintentar cámara";
+    b.onclick = function () { aviso.style.display = "none"; arrancar(null); };
+    barra.appendChild(b);
+    ajustarAlto();
+  }
+
+  // Si el aparato tiene varias camaras, dejar cambiarla a mano
+  function listarCamaras() {
+    if (!navigator.mediaDevices.enumerateDevices) return;
+    navigator.mediaDevices.enumerateDevices().then(function (ds) {
+      var cams = ds.filter(function (d) { return d.kind === "videoinput"; });
+      if (cams.length < 2 || document.getElementById("selector")) return;
+      var sel = document.createElement("select");
+      sel.id = "selector";
+      cams.forEach(function (c, i) {
+        var o = document.createElement("option");
+        o.value = c.deviceId;
+        o.textContent = c.label || ("Cámara " + (i + 1));
+        sel.appendChild(o);
+      });
+      sel.onchange = function () { arrancar(sel.value); };
+      barra.appendChild(sel);
+      ajustarAlto();
+    }).catch(function () {});
+  }
+
+  // ---- Bucle de lectura ----
+  function escanear() {
+    if (video.readyState === video.HAVE_ENOUGH_DATA) {
+      var w = video.videoWidth, h = video.videoHeight;
+      if (w && h) {
+        // Trabajar a ancho acotado: suficiente para leer y mucho mas liviano
+        var escala = Math.min(1, 640 / w);
+        lienzo.width = Math.round(w * escala);
+        lienzo.height = Math.round(h * escala);
+        ctx.drawImage(video, 0, 0, lienzo.width, lienzo.height);
+        var img = ctx.getImageData(0, 0, lienzo.width, lienzo.height);
+        var r = null;
+        try {
+          r = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
+        } catch (e) { r = null; }
+
+        if (r && r.data) {
+          var ahora = Date.now();
+          // No reenviar el mismo QR en rafaga; el de profesor se renueva
+          // cada 2 minutos, asi que 3 s de guarda es de sobra.
+          if (r.data !== ultimoTexto || ahora - ultimoEnvio > 3000) {
+            ultimoTexto = r.data;
+            ultimoEnvio = ahora;
+            cuadro.classList.add("ok");
+            di("QR leído, registrando…", "listo");
+            valor({ texto: r.data, ts: ahora });
+            setTimeout(function () {
+              cuadro.classList.remove("ok");
+              di("Buscando QR… apunta al código", "buscando");
+            }, 1200);
+          }
+        }
+      }
+    }
+    requestAnimationFrame(escanear);
+  }
+
+  window.addEventListener("message", function (e) {
+    if (e.data && e.data.type === "streamlit:render") ajustarAlto();
+  });
+  window.addEventListener("resize", ajustarAlto);
+
+  listo();
+  ajustarAlto();
+  arrancar(null);
+})();
+</script>
+</body>
+</html>

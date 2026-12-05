@@ -39,8 +39,14 @@ from backend.qr_utils import (
     validar_codigo_qr_profesor_detallado,
 )
 from backend.utils import MESES, verificar_permisos
+from ui.componentes.qr_scanner import escaner_qr
 
 _OPCIONES_ESTADO = ["Presente", "Ausente", "Justificado"]
+
+# Los jugadores parten en Presente (se pasa lista y se descuentan los que
+# faltan). Los profesores parten en Ausente: son pocos, y se marca a los
+# que efectivamente llegaron, sea a mano o escaneando su QR.
+_ESTADO_PROF_POR_DEFECTO = "Ausente"
 
 _SVG_GRUPO = (
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
@@ -886,9 +892,13 @@ def _sincronizar_borrador_profesores(fecha_str: str, profesores: list) -> None:
         for p in profesores:
             pid = p["id"]
             reg = previa.get(pid, {})
-            est = reg.get("estado", "Presente")
+            # Los profesores arrancan en Ausente y se marcan los que vinieron
+            # (al reves que los jugadores, que parten en Presente): son pocos
+            # y lo normal es confirmar asistencia uno a uno, ademas de que el
+            # escaneo del QR va marcando Presente a medida que llegan.
+            est = reg.get("estado", _ESTADO_PROF_POR_DEFECTO)
             if est not in _OPCIONES_ESTADO:
-                est = "Presente"
+                est = _ESTADO_PROF_POR_DEFECTO
             borrador[pid] = {
                 "estado": est,
                 "obs": reg.get("observacion") or "",
@@ -901,7 +911,7 @@ def _sincronizar_borrador_profesores(fecha_str: str, profesores: list) -> None:
         borrador = st.session_state.setdefault("asist_prof_draft", {})
         for p in profesores:
             if p["id"] not in borrador:
-                borrador[p["id"]] = {"estado": "Presente", "obs": ""}
+                borrador[p["id"]] = {"estado": _ESTADO_PROF_POR_DEFECTO, "obs": ""}
 
 
 def _actualizar_estado_profesor(pid: str, widget_key: str) -> None:
@@ -1204,7 +1214,7 @@ def _procesar_imagen_qr_profesor(
     profesores_map: dict,
     asistencia_actual: dict,
 ) -> None:
-    """Decodifica un QR de profesor y registra únicamente su asistencia como Presente."""
+    """Decodifica un QR de profesor desde una imagen y registra su asistencia."""
     frame_hash = hashlib.sha256(img_bytes).hexdigest()
     if st.session_state.get("qr_last_frame_hash") == frame_hash:
         return
@@ -1219,6 +1229,20 @@ def _procesar_imagen_qr_profesor(
         st.rerun()
         return
 
+    _procesar_texto_qr_profesor(texto_qr, fecha_sel, profesores_map, asistencia_actual)
+
+
+def _procesar_texto_qr_profesor(
+    texto_qr: str,
+    fecha_sel: date,
+    profesores_map: dict,
+    asistencia_actual: dict,
+) -> None:
+    """Valida el contenido de un QR ya decodificado y marca al profesor Presente.
+
+    Se separa de la lectura de la imagen porque el escáner en vivo decodifica
+    en el navegador y entrega directamente el texto, sin pasar por una foto.
+    """
     res_val = validar_codigo_qr_profesor_detallado(texto_qr)
     if not res_val["valido"]:
         if res_val["motivo"] == "expirado":
@@ -1314,22 +1338,40 @@ def _render_escanear_qr_profesores(profesores: list, categorias_por_prof: dict) 
             st.markdown("#### :material/qr_code_scanner: Escanear Credencial QR")
             st.caption("Apunta la cámara al QR del profesor y pulsa el botón para capturar. Su asistencia quedará marcada como Presente.")
 
-            foto_cam = st.camera_input(
-                "Cámara QR",
-                label_visibility="collapsed",
-                key=f"qr_cam_prof_{cam_ver}",
-            )
-            if foto_cam is not None:
-                _procesar_imagen_qr_profesor(foto_cam.getvalue(), fecha_sel, profesores_map, estado_por_prof)
+            # Escaner propio: arranca solo con la camara TRASERA y lee en
+            # cuanto el QR entra en cuadro. st.camera_input no servia aqui
+            # porque abre la frontal (la de selfie) y obliga a pulsar un
+            # boton por cada intento.
+            lectura = escaner_qr(key=f"qr_scan_vivo_{cam_ver}")
+            if lectura and lectura.get("texto"):
+                # El componente reenvia el mismo QR si sigue en cuadro; el
+                # "ts" distingue lecturas y evita reprocesar en bucle.
+                marca = f"{lectura.get('ts')}:{lectura['texto']}"
+                if st.session_state.get("qr_ultima_lectura") != marca:
+                    st.session_state["qr_ultima_lectura"] = marca
+                    _procesar_texto_qr_profesor(
+                        lectura["texto"], fecha_sel, profesores_map, estado_por_prof
+                    )
 
-            with st.expander("¿Prefieres subir una imagen del QR?", expanded=False):
-                img_subida = st.file_uploader(
-                    "Subir imagen QR (PNG, JPG, WEBP)",
-                    type=["png", "jpg", "jpeg", "webp"],
-                    key=f"qr_upload_prof_{cam_ver}",
-                )
-                if img_subida is not None:
-                    _procesar_imagen_qr_profesor(img_subida.getvalue(), fecha_sel, profesores_map, estado_por_prof)
+            # Respaldo: el navegador solo entrega la camara en paginas https
+            # (o localhost), asi que por red local la bloquea. La subida de
+            # imagen queda visible porque en el movil abre la camara trasera
+            # y es el camino que si funciona sin https.
+            st.markdown('<hr class="asist-row-sep">', unsafe_allow_html=True)
+            st.markdown("**Desde el teléfono: toma la foto del QR**")
+            st.caption(
+                "Si el recuadro de la cámara aparece en blanco o pide permiso y no abre, "
+                "es porque el navegador sólo permite la cámara en sitios **https**. "
+                "Usa este botón: al abrirlo puedes elegir **Cámara** y se usa la trasera."
+            )
+            img_subida = st.file_uploader(
+                "Foto del QR (PNG, JPG, WEBP)",
+                type=["png", "jpg", "jpeg", "webp"],
+                label_visibility="collapsed",
+                key=f"qr_upload_prof_{cam_ver}",
+            )
+            if img_subida is not None:
+                _procesar_imagen_qr_profesor(img_subida.getvalue(), fecha_sel, profesores_map, estado_por_prof)
 
     with col_estado:
         with st.container(border=True):
