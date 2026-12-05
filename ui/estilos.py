@@ -103,13 +103,14 @@ def inject_css() -> None:
         }
 
         /* Evitar que columnas de Streamlit desborden o corten contenido interno.
-           OJO con el @media: bajo 640px Streamlit apila las columnas
-           poniéndoles min-width: calc(100% - 1.8rem). Un "min-width: 0
-           !important" sin condición le ganaba a esa regla y dejaba las
-           columnas lado a lado en el celular, apretadas hasta cortarse
-           (el login se veía partido en dos mitades de ~190px). Por eso
-           esto sólo corre de 641px hacia arriba. */
-        @media (min-width: 641px) {
+           OJO con el @media: este "min-width: 0 !important" le gana al
+           min-width con que Streamlit apila las columnas, así que dejaba
+           las columnas lado a lado y apretadas hasta cortarse (el login
+           partido en dos mitades, los formularios de Administración con
+           las etiquetas una palabra por línea). Sólo debe correr donde de
+           verdad hay sitio: 769px hacia arriba, el mismo corte donde
+           termina la capa móvil de más abajo. */
+        @media (min-width: 769px) {
             [data-testid="stColumn"] {
                 min-width: 0 !important;
             }
@@ -194,7 +195,11 @@ def inject_css() -> None:
             background-color: #161616 !important;
             border: 1px solid #2A2A2A !important;
             position: relative;
-            margin: 0 8px;
+            /* Sin margen lateral: así el recuadro queda a ras del separador
+               de la cabecera y del botón de cerrar sesión. Con los 8px que
+               tenía quedaba más estrecho que todo lo demás y se veía
+               descentrado dentro del menú. */
+            margin: 0;
             box-shadow: 0 4px 15px rgba(0,0,0,0.3);
         }
         
@@ -471,10 +476,10 @@ def inject_css() -> None:
                 left: 0;
                 right: 0;
                 height: calc(54px + env(safe-area-inset-top, 0px));
-                background: rgba(247, 248, 250, 0.92);
-                -webkit-backdrop-filter: blur(10px);
-                backdrop-filter: blur(10px);
-                border-bottom: 1px solid rgba(26, 26, 26, 0.07);
+                /* Opaca a propósito: translúcida con blur se leía el
+                   título de la página por debajo al hacer scroll. */
+                background: #F7F8FA;
+                border-bottom: 1px solid rgba(26, 26, 26, 0.09);
                 z-index: 98;
                 pointer-events: none;
             }
@@ -534,6 +539,46 @@ def inject_css() -> None:
                 box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
             }
 
+            /* ---- Una columna por fila hasta 768px ----
+               Streamlit sólo apila por su cuenta bajo 640px, así que entre
+               641 y 768 las vistas de dos columnas (Administración, el
+               escaneo QR, los formularios) quedaban lado a lado en menos
+               de 200px por columna: etiquetas partidas una palabra por
+               línea y tablas cortadas.
+
+               SIN !important y con especificidad (0,2,0): le gana a la
+               clase de emotion de Streamlit (0,1,0) pero pierde contra los
+               ajustes por componente de cada página, que sí usan
+               !important (los accesos rápidos del profesor, los filtros,
+               las filas de asistencia) y deben seguir yendo de a dos. */
+            [data-testid="stMain"] [data-testid="stHorizontalBlock"] {
+                flex-wrap: wrap;
+            }
+            [data-testid="stMain"] [data-testid="stColumn"] {
+                flex-basis: 100%;
+                min-width: 100%;
+            }
+
+            /* El gap de 1.25rem estaba pensado como separación horizontal;
+               al apilarse se vuelve vertical y estira muchísimo la vista. */
+            [data-testid="stMain"] [data-testid="stHorizontalBlock"] {
+                gap: 0.55rem !important;
+            }
+
+            /* ---- Métricas de a dos por fila ----
+               Apiladas de a una (4 métricas = 4 pantallazos) no se podían
+               comparar. En rejilla de 2 se leen de un vistazo. */
+            [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) {
+                display: flex !important;
+                flex-wrap: wrap !important;
+                gap: 8px !important;
+            }
+            [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"] {
+                flex: 1 1 calc(50% - 4px) !important;
+                width: calc(50% - 4px) !important;
+                min-width: calc(50% - 4px) !important;
+            }
+
             /* ---- Nada debe desbordar a lo ancho ----
                Una sola palabra larga (un correo, una URL de comprobante)
                bastaba para provocar scroll horizontal en toda la página. */
@@ -586,6 +631,17 @@ def inject_css() -> None:
             [data-testid="stMain"] .stButton > button:hover,
             [data-testid="stMain"] .stFormSubmitButton > button:hover {
                 transform: none !important;
+            }
+            /* La etiqueta de un botón nunca debe partirse a mitad de
+               palabra ("Guardar configuraci/ón", "Ver Hor/ario Sem/anal"):
+               que corte entre palabras y sólo rompa una palabra suelta si
+               de verdad no cabe entera. */
+            [data-testid="stMain"] .stButton > button p,
+            [data-testid="stMain"] .stFormSubmitButton > button p,
+            [data-testid="stMain"] .stDownloadButton > button p {
+                word-break: normal;
+                overflow-wrap: break-word;
+                hyphens: none;
             }
 
             /* ---- Encabezados ---- */
@@ -727,34 +783,6 @@ def inject_css() -> None:
         /* ---------------- TELÉFONO (st.columns ya apilado) ---------------- */
         @media (max-width: 640px) {
 
-            /* ---- Una columna por fila ----
-               No se fuerza el ancho de las columnas a mano: basta con no
-               pisar el min-width de Streamlit (ver el @media de arriba) y
-               él las apila solo. Hacerlo a la fuerza aquí tendría más
-               especificidad que los ajustes por componente de cada página
-               (los accesos rápidos del profesor, los filtros, las filas de
-               asistencia) y rompería los que a propósito van de a dos. */
-            [data-testid="stMain"] [data-testid="stHorizontalBlock"] {
-                flex-wrap: wrap !important;
-                /* El gap de 1.25rem estaba pensado como separación
-                   horizontal; al apilarse se vuelve vertical y estira
-                   muchísimo cada vista. */
-                gap: 0.55rem !important;
-            }
-
-            /* ---- Métricas de a dos por fila ----
-               Apiladas de a una (4 métricas = 4 pantallazos) no se podían
-               comparar. En rejilla de 2 se leen de un vistazo. */
-            [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) {
-                display: flex !important;
-                flex-wrap: wrap !important;
-                gap: 8px !important;
-            }
-            [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"] {
-                flex: 1 1 calc(50% - 4px) !important;
-                width: calc(50% - 4px) !important;
-                min-width: calc(50% - 4px) !important;
-            }
             [data-testid="stMetric"] { padding: 11px 12px; border-radius: 11px; }
             [data-testid="stMetricLabel"] p { font-size: 11.5px !important; line-height: 1.3 !important; }
             [data-testid="stMetricValue"] { font-size: 21px !important; }

@@ -169,6 +169,11 @@ def render_sidebar() -> str:
             opciones,
             format_func=lambda x: f"{iconos_nav.get(x, '')}\u00A0\u00A0{x}",
             label_visibility="collapsed",
+            # Por defecto st.radio usa width="content": el recuadro del menu
+            # encogia al ancho del texto y toda la holgura quedaba a la
+            # derecha, dejandolo descentrado en el sidebar (muy visible con
+            # el Apoderado, que solo tiene un modulo).
+            width="stretch",
             key="main_nav_radio",
         )
 
