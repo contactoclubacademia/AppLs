@@ -413,6 +413,23 @@ div.block-container [data-testid="stExpander"] details summary p {
     [data-testid="stMain"] { display: block !important; min-height: auto !important; }
     div.block-container,
     [data-testid="stMainBlockContainer"] { padding: 16px 0 24px 0 !important; }
+
+    /* Marca arriba y formulario abajo, cada uno a ancho completo.
+       El "min-width: 0 !important" de la regla base le ganaba al
+       min-width con que Streamlit apila las columnas, así que las dos
+       mitades se quedaban lado a lado y el formulario salía cortado.
+       Aquí se revierte sólo para el celular. */
+    div.block-container [data-testid="stHorizontalBlock"],
+    [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap !important;
+    }
+    div.block-container [data-testid="stColumn"],
+    [data-testid="stMainBlockContainer"] [data-testid="stColumn"] {
+        flex: 1 1 100% !important;
+        width: 100% !important;
+        min-width: 100% !important;
+        max-width: 100% !important;
+    }
     .st-key-login_brand { min-height: auto; padding: 24px 20px !important; border-bottom: 3px solid #C8102E; }
     .login-brand-logo { width: 100px; margin-bottom: 12px; }
     .login-brand-name { font-size: 17px !important; }

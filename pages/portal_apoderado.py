@@ -11,6 +11,7 @@ Rol requerido: Apoderado
 
 import io
 from datetime import date, datetime
+from html import escape as html_escape
 
 import streamlit as st
 
@@ -23,6 +24,197 @@ from backend.database import (
     obtener_horarios_categoria
 )
 from backend.utils import MESES
+
+
+_DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+
+# =============================================================================
+# CSS DEL PORTAL
+# =============================================================================
+# El portal es la vista que los apoderados abren casi siempre desde el
+# celular, así que los dos bloques densos (los 12 meses del año y el horario
+# semanal de 7 días) se arman como rejillas HTML propias en vez de st.columns.
+# Motivo: bajo 640px Streamlit fuerza min-width:100% en cada columna, de modo
+# que un st.columns(4) con 12 meses se convertía en 12 filas a pantalla
+# completa, y el st.columns(7) del horario en otras 7. Con rejilla propia
+# controlamos cuántas celdas entran por fila en cada tamaño de pantalla.
+_PORTAL_CSS = """
+<style>
+/* ==================== ESTADO DE PAGOS: REJILLA DE MESES ==================== */
+.pa-mes-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+    gap: 10px;
+    margin-top: 6px;
+}
+.pa-mes {
+    border-radius: 12px;
+    padding: 10px 12px;
+    border: 1px solid #E5E7EB;
+    background: #F9FAFB;
+    min-width: 0;
+}
+.pa-mes-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.pa-mes-nombre {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #111827;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.pa-mes-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #9CA3AF;
+}
+.pa-mes-estado {
+    font-size: 12px;
+    font-weight: 600;
+    margin-top: 5px;
+    line-height: 1.3;
+}
+.pa-mes-monto {
+    font-size: 11.5px;
+    color: #4B5563;
+    margin-top: 2px;
+}
+
+/* Un color por estado, para reconocerlo de un vistazo sin leer */
+.pa-mes--pagado    { background: #E7F6EC; border-color: #9ADFA9; }
+.pa-mes--pagado    .pa-mes-estado { color: #166534; }
+.pa-mes--pagado    .pa-mes-dot    { background: #16A34A; }
+
+.pa-mes--abono     { background: #FEF6E7; border-color: #FBD38D; }
+.pa-mes--abono     .pa-mes-estado { color: #92400E; }
+.pa-mes--abono     .pa-mes-dot    { background: #D97706; }
+
+.pa-mes--revision  { background: #EAF2FD; border-color: #A8C7F0; }
+.pa-mes--revision  .pa-mes-estado { color: #1E40AF; }
+.pa-mes--revision  .pa-mes-dot    { background: #2563EB; }
+
+.pa-mes--rechazado { background: #FDECEC; border-color: #F6B6B6; }
+.pa-mes--rechazado .pa-mes-estado { color: #991B1B; }
+.pa-mes--rechazado .pa-mes-dot    { background: #DC2626; }
+
+.pa-mes--impago    { background: #FFF5F6; border-color: #F3C3C9; }
+.pa-mes--impago    .pa-mes-estado { color: #9F1239; }
+.pa-mes--impago    .pa-mes-dot    { background: #E11D48; }
+
+.pa-mes--futuro    { background: #F4F5F7; border-color: #E2E4E8; }
+.pa-mes--futuro    .pa-mes-estado { color: #6B7280; }
+.pa-mes--futuro    .pa-mes-dot    { background: #CBD5E1; }
+
+/* ==================== HORARIO SEMANAL ==================== */
+.pa-sem-desktop { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.pa-sem-mobile  { display: none; }
+
+.pa-sem-dia {
+    background: #FFFFFF;
+    border: 1px solid #E2E4E8;
+    border-radius: 11px;
+    padding: 8px 6px;
+    text-align: center;
+    min-width: 0;
+}
+.pa-sem-dia--activo { border-color: #C8102E; background: #FFF9FA; }
+.pa-sem-nombre {
+    font-size: 12px;
+    font-weight: 700;
+    color: #111827;
+    margin-bottom: 6px;
+}
+.pa-sem-slot {
+    font-size: 12px;
+    font-weight: 600;
+    color: #6E1423;
+    background: #F6E7EA;
+    border-radius: 7px;
+    padding: 4px 2px;
+    margin-bottom: 4px;
+    line-height: 1.35;
+}
+.pa-sem-libre { font-size: 11px; color: #9CA3AF; }
+
+/* Versión celular: una fila por día con entrenamiento. Los días libres no
+   se listan, así el apoderado ve sólo lo que le sirve. */
+.pa-sem-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: #FFFFFF;
+    border: 1px solid #E2E4E8;
+    border-left: 4px solid #C8102E;
+    border-radius: 11px;
+    padding: 10px 12px;
+    margin-bottom: 7px;
+}
+.pa-sem-row-dia {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #111827;
+    min-width: 82px;
+}
+.pa-sem-row-horas {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.pa-sem-chip {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #6E1423;
+    background: #F6E7EA;
+    border-radius: 999px;
+    padding: 4px 10px;
+    white-space: nowrap;
+}
+
+/* ==================== SUBIDA DE COMPROBANTE ==================== */
+/* Zona de arrastre generosa en escritorio (la foto se arrastra desde el
+   explorador); en celular manda el bloque responsive de abajo. */
+[data-testid="stFileUploaderDropzone"] {
+    padding: 3.5rem 1rem !important;
+    min-height: 200px !important;
+}
+[data-testid="stFileUploaderDropzone"] button {
+    transform: scale(1.3);
+    margin-right: 15px;
+}
+
+/* ==================== TELÉFONO ==================== */
+@media (max-width: 640px) {
+    .pa-mes-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+    }
+    .pa-mes { padding: 9px 10px; border-radius: 11px; }
+    .pa-mes-nombre { font-size: 13px; }
+    .pa-mes-estado { font-size: 11.5px; }
+
+    .pa-sem-desktop { display: none; }
+    .pa-sem-mobile  { display: block; }
+
+    /* En celular, el dropzone gigante con el botón escalado 1.3 dejaba el
+       texto cortado y el botón fuera de la tarjeta. */
+    [data-testid="stFileUploaderDropzone"] {
+        padding: 14px 12px !important;
+        min-height: 0 !important;
+    }
+    [data-testid="stFileUploaderDropzone"] button {
+        transform: none !important;
+        margin-right: 0 !important;
+    }
+}
+</style>
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +333,8 @@ def render_portal_apoderado() -> None:
     if "msg_portal_err" in st.session_state:
         st.error(st.session_state.pop("msg_portal_err"), icon=":material/error:")
 
-    st.title(f":material/shield_person: Portal del Apoderado")
+    st.markdown(_PORTAL_CSS, unsafe_allow_html=True)
+    st.title(":material/shield_person: Portal del Apoderado")
     st.caption(f"Bienvenido/a, **{user['nombre']}**")
 
     # Cargar jugadores
@@ -225,25 +418,41 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
 
     with st.container(border=True):
         st.markdown("#### Estado de pagos — año actual")
-        cols = st.columns(4)
+        celdas = []
         for idx, mes_name in enumerate(MESES):
-            col = cols[idx % 4]
             key = (mes_name, anio_actual)
             total_mes = pagos_agrupados.get(key, 0.0)
-            
-            with col:
-                if total_mes >= VALOR_MENSUALIDAD:
-                    st.markdown(f"**{mes_name}**\n\n:material/check_circle: Pagado")
-                elif total_mes > 0:
-                    st.markdown(f"**{mes_name}**\n\n:material/payments: Abono (${total_mes:,.0f})")
-                elif key in pendiente_set:
-                    st.markdown(f"**{mes_name}**\n\n:material/pending: En revisión")
-                elif key in rechazado_map:
-                    st.markdown(f"**{mes_name}**\n\n:material/cancel: Rechazado")
-                elif idx + 1 <= mes_actual:
-                    st.markdown(f"**{mes_name}**\n\n:material/error: Sin pagar")
-                else:
-                    st.markdown(f"**{mes_name}**\n\n:material/radio_button_unchecked: Pendiente")
+
+            monto_txt = ""
+            if total_mes >= VALOR_MENSUALIDAD:
+                clase, estado = "pagado", "Pagado"
+            elif total_mes > 0:
+                clase, estado = "abono", "Abono"
+                monto_txt = f"${total_mes:,.0f}"
+            elif key in pendiente_set:
+                clase, estado = "revision", "En revisión"
+            elif key in rechazado_map:
+                clase, estado = "rechazado", "Rechazado"
+            elif idx + 1 <= mes_actual:
+                clase, estado = "impago", "Sin pagar"
+            else:
+                clase, estado = "futuro", "Pendiente"
+
+            monto_html = f'<div class="pa-mes-monto">{monto_txt}</div>' if monto_txt else ""
+            celdas.append(
+                f'<div class="pa-mes pa-mes--{clase}">'
+                f'<div class="pa-mes-top">'
+                f'<span class="pa-mes-nombre">{html_escape(mes_name)}</span>'
+                f'<span class="pa-mes-dot"></span>'
+                f"</div>"
+                f'<div class="pa-mes-estado">{estado}</div>'
+                f"{monto_html}"
+                f"</div>"
+            )
+        st.markdown(
+            f'<div class="pa-mes-grid">{"".join(celdas)}</div>',
+            unsafe_allow_html=True,
+        )
 
     # Mostrar motivo de rechazo si hay alguno este mes
     mes_actual_nombre = MESES[mes_actual - 1]
@@ -306,22 +515,6 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict) -> None:
         # Hacemos el uploader principal al inicio y que ocupe todo el ancho
         st.markdown("#### Paso 1: Sube la foto del comprobante")
         st.write("Sube una foto clara del comprobante. El sistema intentará leer los datos automáticamente.")
-        
-        st.markdown(
-            """
-            <style>
-            [data-testid="stFileUploaderDropzone"] {
-                padding: 3.5rem 1rem !important;
-                min-height: 200px !important;
-            }
-            [data-testid="stFileUploaderDropzone"] button {
-                transform: scale(1.3);
-                margin-right: 15px;
-            }
-            </style>
-            """,
-            unsafe_allow_html=True
-        )
         
         archivo = st.file_uploader(
             "Foto del comprobante (JPG, PNG, WEBP) *",
@@ -513,6 +706,67 @@ def _render_tab_asistencia(jugador: dict) -> None:
 # TAB 3: CATEGORÍA
 # ---------------------------------------------------------------------------
 
+def _render_horario_semanal(horarios: list) -> None:
+    """Pinta el horario semanal en dos versiones y deja que el CSS elija.
+
+    En escritorio, rejilla de 7 columnas (vista de semana completa).
+    En celular, una fila por día con entrenamiento: siete columnas apiladas
+    obligaban a recorrer toda la pantalla para encontrar los dos o tres días
+    que de verdad importan.
+    """
+    # Agrupar los bloques por día (1 = lunes ... 7 = domingo) como pares
+    # (inicio, fin) ya escapados, porque cada vista los junta distinto.
+    por_dia: dict[int, list[tuple[str, str]]] = {}
+    for h in horarios:
+        try:
+            dia = int(h["dia_semana"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not 1 <= dia <= 7:
+            continue
+        inicio = html_escape(str(h["hora_inicio"])[:5])
+        fin = html_escape(str(h["hora_fin"])[:5])
+        por_dia.setdefault(dia, []).append((inicio, fin))
+
+    # ---- Escritorio: semana completa, incluidos los días libres ----
+    celdas = []
+    for i, nombre in enumerate(_DIAS_SEMANA, start=1):
+        tramos = por_dia.get(i, [])
+        clase = "pa-sem-dia pa-sem-dia--activo" if tramos else "pa-sem-dia"
+        if tramos:
+            cuerpo = "".join(
+                f'<div class="pa-sem-slot">{ini}<br>{fin}</div>' for ini, fin in tramos
+            )
+        else:
+            cuerpo = '<div class="pa-sem-libre">Libre</div>'
+        celdas.append(
+            f'<div class="{clase}">'
+            f'<div class="pa-sem-nombre">{html_escape(nombre[:3])}</div>'
+            f"{cuerpo}"
+            f"</div>"
+        )
+    desktop = f'<div class="pa-sem-desktop">{"".join(celdas)}</div>'
+
+    # ---- Celular: sólo los días con entrenamiento ----
+    filas = []
+    for i, nombre in enumerate(_DIAS_SEMANA, start=1):
+        tramos = por_dia.get(i, [])
+        if not tramos:
+            continue
+        chips = "".join(
+            f'<span class="pa-sem-chip">{ini} - {fin}</span>' for ini, fin in tramos
+        )
+        filas.append(
+            f'<div class="pa-sem-row">'
+            f'<div class="pa-sem-row-dia">{html_escape(nombre)}</div>'
+            f'<div class="pa-sem-row-horas">{chips}</div>'
+            f"</div>"
+        )
+    mobile = f'<div class="pa-sem-mobile">{"".join(filas)}</div>'
+
+    st.markdown(desktop + mobile, unsafe_allow_html=True)
+
+
 def _render_tab_categoria(jugador: dict) -> None:
     st.subheader(f":material/sports_soccer: {jugador['categoria_nombre']}")
 
@@ -527,21 +781,7 @@ def _render_tab_categoria(jugador: dict) -> None:
     st.markdown("#### Horario Semanal")
     horarios = obtener_horarios_categoria(jugador["categoria_id"])
     if horarios:
-        dias_semana = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
-        cols_dias = st.columns(7)
-        for i, col in enumerate(cols_dias):
-            dia_num = i + 1
-            with col:
-                st.markdown(f"<div style='text-align: center;'><b>{dias_semana[i][:3]}</b></div>", unsafe_allow_html=True)
-                horarios_dia = [h for h in horarios if h["dia_semana"] == dia_num]
-                if not horarios_dia:
-                    st.caption("<div style='text-align: center; font-size: 11px;'>Libre</div>", unsafe_allow_html=True)
-                else:
-                    for h in horarios_dia:
-                        h_inicio = str(h["hora_inicio"])[:5]
-                        h_fin = str(h["hora_fin"])[:5]
-                        with st.container(border=True):
-                            st.markdown(f"<div style='text-align: center; font-size: 13px;'>{h_inicio}<br>{h_fin}</div>", unsafe_allow_html=True)
+        _render_horario_semanal(horarios)
     else:
         st.info("Esta categoría no tiene un horario configurado aún.")
 

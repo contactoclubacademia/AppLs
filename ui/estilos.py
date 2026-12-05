@@ -102,9 +102,17 @@ def inject_css() -> None:
             }
         }
 
-        /* Evitar que columnas de Streamlit desborden o corten contenido interno */
-        [data-testid="stColumn"] {
-            min-width: 0 !important;
+        /* Evitar que columnas de Streamlit desborden o corten contenido interno.
+           OJO con el @media: bajo 640px Streamlit apila las columnas
+           poniéndoles min-width: calc(100% - 1.8rem). Un "min-width: 0
+           !important" sin condición le ganaba a esa regla y dejaba las
+           columnas lado a lado en el celular, apretadas hasta cortarse
+           (el login se veía partido en dos mitades de ~190px). Por eso
+           esto sólo corre de 641px hacia arriba. */
+        @media (min-width: 641px) {
+            [data-testid="stColumn"] {
+                min-width: 0 !important;
+            }
         }
 
         /* Header fantasma invisible */
@@ -293,6 +301,10 @@ def inject_css() -> None:
         .page-header h1 { margin: 0; font-size: 25px; font-weight: 700; color: #1A1A1A; }
         .page-header p  { margin: 2px 0 0 0; color: #6B7280; font-size: 14px; }
 
+        /* Fondo de la barra superior fija: sólo existe en celular
+           (ver bloque RESPONSIVE). En escritorio no se dibuja. */
+        .mobile-appbar { display: none; }
+
         .topbar-chip {
             display: flex;
             align-items: center;
@@ -411,91 +423,6 @@ def inject_css() -> None:
 
         div[data-testid="stAlert"] { border-radius: 10px; }
 
-        /* ==================== RESPONSIVE (TELÉFONO) ====================
-           Ajustes seguros de Streamlit nativo para experiencia tipo app móvil */
-        @media (max-width: 768px) {
-            /* Botón flotante limpio para abrir el menú lateral en celular */
-            [data-testid="stExpandSidebarButton"],
-            [data-testid="stSidebarCollapsedControl"],
-            [data-testid="collapsedControl"] {
-                position: fixed !important;
-                top: 10px !important;
-                left: 10px !important;
-                margin: 0 !important;
-                background-color: #FFFFFF !important;
-                border: 1px solid #E2E4E8 !important;
-                border-radius: 10px !important;
-                box-shadow: 0 3px 10px rgba(0, 0, 0, 0.10) !important;
-                min-width: 40px !important;
-                min-height: 40px !important;
-                align-items: center !important;
-                justify-content: center !important;
-            }
-            [data-testid="stExpandSidebarButton"] svg,
-            [data-testid="collapsedControl"] svg {
-                fill: #C8102E !important;
-                color: #C8102E !important;
-            }
-
-            .main .block-container,
-            div.block-container,
-            [data-testid="stMainBlockContainer"],
-            [data-testid="stAppViewBlockContainer"] {
-                padding-top: 3.6rem !important;
-                padding-left: 0.85rem !important;
-                padding-right: 0.85rem !important;
-                padding-bottom: 2.2rem !important;
-            }
-            .main .block-container h1,
-            [data-testid="stMainBlockContainer"] h1,
-            [data-testid="stAppViewBlockContainer"] h1 {
-                margin-top: 0 !important;
-            }
-            .topbar-chip {
-                position: fixed;
-                top: 12px;
-                right: 10px;
-                margin: 0;
-                max-width: calc(100vw - 74px);
-                white-space: nowrap;
-                overflow: hidden;
-                text-overflow: ellipsis;
-                font-size: 11px;
-                padding: 7px 11px;
-                z-index: 99;
-                box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
-            }
-            /* Botones cómodos para tocar con el dedo */
-            [data-testid="stMain"] .stButton > button,
-            [data-testid="stMain"] .stFormSubmitButton > button {
-                min-height: 44px;
-                border-radius: 11px;
-            }
-            .page-header { margin-bottom: 14px; }
-            .page-header h1 { font-size: 18px !important; }
-            .page-header p { font-size: 12px !important; }
-            
-            /* Títulos generales de Streamlit (Markdown) equilibrados para celular */
-            h1, .stMarkdown h1 { font-size: 20px !important; }
-            h2, .stMarkdown h2 { font-size: 17px !important; }
-            h3, .stMarkdown h3 { font-size: 15.5px !important; }
-            h4, .stMarkdown h4 { font-size: 14.5px !important; }
-            
-            /* Pestañas (Tabs) más limpias */
-            .stTabs button p { font-size: 13px !important; }
-
-            .login-wrapper { padding-top: 50px; }
-            .login-card { padding: 25px 15px 10px 15px; }
-            .login-title { font-size: 18px !important; margin-top: 5px; }
-            .login-subtitle { font-size: 12px !important; }
-            
-            div[data-testid="stForm"] { padding: 14px 14px 18px 14px; }
-            .asistencia-header-row { display: none; }
-            div[data-testid="stRadio"] label p { font-size: 13.5px !important; }
-            .sidebar-brand { font-size: 16px; }
-        }
-
-
         /* ==================== STATS CARDS ==================== */
         .stats-card {
             background-color: #FFFFFF; padding: 15px; border-radius: 8px;
@@ -514,6 +441,358 @@ def inject_css() -> None:
             font-size: 16px; margin-top: 15px; color: #1A1A1A;
         }
         .total-recaudado span { color: #C8102E; }
+
+        /* ==================== RESPONSIVE / EXPERIENCIA MÓVIL ====================
+           Capa GLOBAL de celular: vale para todas las vistas, porque
+           app.py llama a inject_css() en cada rerun antes de enrutar.
+
+           Dos cortes:
+             - 768px -> tablet y teléfono en horizontal
+             - 640px -> teléfono. Coincide con el breakpoint interno de
+               Streamlit (theme.breakpoints.columns = 640px), donde cada
+               columna de st.columns pasa a min-width:100% y se apila.
+               Todo lo que dependa de ese apilado va en ese corte.
+
+           Las páginas con componentes propios (asistencia, categorias,
+           inicio_profesor, login) traen su propio bloque; aquí sólo va
+           lo transversal.
+           ------------------------------------------------------------- */
+        @media (max-width: 768px) {
+
+            /* ---- Barra superior fija tipo "app bar" ----
+               El botón del menú y el chip de usuario van fijos arriba.
+               Sin un fondo detrás, el contenido se veía pasar por debajo
+               al hacer scroll. La pinta app.py sólo cuando hay sesión
+               abierta, así no aparece en el login. */
+            .mobile-appbar {
+                display: block;
+                position: fixed;
+                top: 0;
+                left: 0;
+                right: 0;
+                height: calc(54px + env(safe-area-inset-top, 0px));
+                background: rgba(247, 248, 250, 0.92);
+                -webkit-backdrop-filter: blur(10px);
+                backdrop-filter: blur(10px);
+                border-bottom: 1px solid rgba(26, 26, 26, 0.07);
+                z-index: 98;
+                pointer-events: none;
+            }
+
+            /* Botón flotante para abrir el menú lateral */
+            [data-testid="stExpandSidebarButton"],
+            [data-testid="stSidebarCollapsedControl"],
+            [data-testid="collapsedControl"] {
+                position: fixed !important;
+                top: calc(8px + env(safe-area-inset-top, 0px)) !important;
+                left: 10px !important;
+                margin: 0 !important;
+                background-color: #FFFFFF !important;
+                border: 1px solid #E2E4E8 !important;
+                border-radius: 12px !important;
+                box-shadow: 0 3px 10px rgba(0, 0, 0, 0.10) !important;
+                min-width: 42px !important;
+                min-height: 42px !important;
+                align-items: center !important;
+                justify-content: center !important;
+            }
+            [data-testid="stExpandSidebarButton"] svg,
+            [data-testid="collapsedControl"] svg {
+                fill: #C8102E !important;
+                color: #C8102E !important;
+            }
+
+            /* Lienzo: deja sitio a la barra fija y respeta notch / barra
+               de inicio del teléfono */
+            .main .block-container,
+            div.block-container,
+            [data-testid="stMainBlockContainer"],
+            [data-testid="stAppViewBlockContainer"] {
+                padding-top: calc(3.9rem + env(safe-area-inset-top, 0px)) !important;
+                padding-left: 0.85rem !important;
+                padding-right: 0.85rem !important;
+                padding-bottom: calc(2.2rem + env(safe-area-inset-bottom, 0px)) !important;
+            }
+            .main .block-container h1,
+            [data-testid="stMainBlockContainer"] h1,
+            [data-testid="stAppViewBlockContainer"] h1 {
+                margin-top: 0 !important;
+            }
+
+            .topbar-chip {
+                position: fixed;
+                top: calc(12px + env(safe-area-inset-top, 0px));
+                right: 10px;
+                margin: 0;
+                max-width: calc(100vw - 74px);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                font-size: 11px;
+                padding: 7px 11px;
+                z-index: 99;
+                box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
+            }
+
+            /* ---- Nada debe desbordar a lo ancho ----
+               Una sola palabra larga (un correo, una URL de comprobante)
+               bastaba para provocar scroll horizontal en toda la página. */
+            .stApp { overflow-x: hidden; }
+            [data-testid="stMain"] .stMarkdown p,
+            [data-testid="stMain"] .stMarkdown li,
+            [data-testid="stMain"] .stMarkdown h1,
+            [data-testid="stMain"] .stMarkdown h2,
+            [data-testid="stMain"] .stMarkdown h3,
+            [data-testid="stMain"] [data-testid="stMetricLabel"],
+            [data-testid="stMain"] label p {
+                overflow-wrap: break-word;
+                word-break: break-word;
+            }
+
+            /* ---- Campos: 16px obligatorio ----
+               Safari en iPhone hace zoom al enfocar un input con fuente
+               menor a 16px y deja el viewport descuadrado al salir. */
+            [data-testid="stMain"] input,
+            [data-testid="stMain"] textarea,
+            [data-testid="stMain"] select,
+            [data-testid="stMain"] [data-baseweb="input"] input,
+            [data-testid="stMain"] [data-baseweb="textarea"] textarea,
+            [data-testid="stMain"] [data-baseweb="select"] input {
+                font-size: 16px !important;
+            }
+            /* Altura cómoda para el dedo en inputs y desplegables */
+            [data-testid="stMain"] [data-baseweb="input"],
+            [data-testid="stMain"] [data-baseweb="select"] > div,
+            [data-testid="stMain"] [data-testid="stDateInput"] [data-baseweb="input"] {
+                min-height: 44px !important;
+            }
+            /* Etiquetas algo más chicas para ganar alto de pantalla */
+            [data-testid="stMain"] [data-testid="stWidgetLabel"] p {
+                font-size: 13.5px !important;
+                margin-bottom: 2px !important;
+            }
+
+            /* ---- Botones táctiles ---- */
+            [data-testid="stMain"] .stButton > button,
+            [data-testid="stMain"] .stFormSubmitButton > button,
+            [data-testid="stMain"] .stDownloadButton > button,
+            [data-testid="stMain"] .stLinkButton > a {
+                min-height: 44px;
+                border-radius: 11px;
+                touch-action: manipulation;
+            }
+            /* En celular no hay hover: el efecto de "levantar" el botón
+               sólo quedaba pegado después de tocarlo. */
+            [data-testid="stMain"] .stButton > button:hover,
+            [data-testid="stMain"] .stFormSubmitButton > button:hover {
+                transform: none !important;
+            }
+
+            /* ---- Encabezados ---- */
+            .page-header { margin-bottom: 14px; }
+            .page-header h1 { font-size: 18px !important; }
+            .page-header p { font-size: 12px !important; }
+            h1, .stMarkdown h1 { font-size: 20px !important; }
+            h2, .stMarkdown h2 { font-size: 17px !important; }
+            h3, .stMarkdown h3 { font-size: 15.5px !important; }
+            h4, .stMarkdown h4 { font-size: 14.5px !important; }
+
+            /* ---- Pestañas ----
+               Streamlit ya agrega flechas de scroll cuando no caben; acá
+               las compactamos, activamos inercia al deslizar y corregimos
+               el degradado de esas flechas, que venía en blanco puro y se
+               notaba como una mancha sobre el fondo gris de la app. */
+            [data-baseweb="tab-list"] {
+                gap: 0.75rem !important;
+                scrollbar-width: none;
+                -webkit-overflow-scrolling: touch;
+                scroll-snap-type: x proximity;
+            }
+            [data-baseweb="tab-list"]::-webkit-scrollbar { display: none; }
+            [data-testid="stTab"] {
+                flex: 0 0 auto !important;
+                scroll-snap-align: start;
+            }
+            /* Sólo la etiqueta de la pestaña: con `.stTabs button p` se
+               achicaba también el texto de todos los botones que viven
+               DENTRO de cada pestaña. */
+            [data-testid="stTab"] p {
+                font-size: 13px !important;
+                white-space: nowrap !important;
+            }
+            [data-testid="stTabsScrollRight"] {
+                background-image: linear-gradient(to right, rgba(243, 244, 247, 0), #F3F4F7 45%) !important;
+            }
+            [data-testid="stTabsScrollLeft"] {
+                background-image: linear-gradient(to left, rgba(243, 244, 247, 0), #F3F4F7 45%) !important;
+            }
+
+            /* ---- Tarjetas y formularios: menos aire lateral ----
+               En 360px de ancho, 1rem de padding por lado se comía el
+               contenido. */
+            [data-testid="stVerticalBlockBorderWrapper"] > div {
+                border-radius: 13px !important;
+            }
+            div[data-testid="stForm"] { padding: 14px 13px 16px 13px; }
+
+            /* ---- Expanders: cabecera cómoda de tocar ---- */
+            [data-testid="stExpander"] summary,
+            [data-testid="stExpander"] details > summary {
+                min-height: 48px !important;
+                padding-top: 8px !important;
+                padding-bottom: 8px !important;
+            }
+            [data-testid="stExpander"] summary p { font-size: 14px !important; }
+            [data-testid="stExpanderDetails"] {
+                padding-left: 2px !important;
+                padding-right: 2px !important;
+            }
+
+            /* ---- Desplegables abiertos: opciones táctiles ---- */
+            [data-baseweb="popover"] [role="option"],
+            [data-baseweb="menu"] li {
+                min-height: 44px !important;
+                display: flex !important;
+                align-items: center !important;
+                font-size: 15px !important;
+            }
+
+            /* ---- Popovers (horario semanal, añadir bloque) ----
+               Streamlit ya les limita ancho y alto en pantallas chicas,
+               pero deja 1.8rem de padding por lado: casi 60px de los 360
+               de un teléfono se iban en aire. */
+            [data-testid="stPopoverBody"] {
+                padding-left: 14px !important;
+                padding-right: 14px !important;
+                padding-top: 14px !important;
+                padding-bottom: 14px !important;
+            }
+
+            /* ---- Alertas y avisos más compactos ---- */
+            div[data-testid="stAlert"] { border-radius: 10px; padding: 10px 12px; }
+            div[data-testid="stAlert"] p { font-size: 13.5px !important; line-height: 1.45 !important; }
+
+            /* ---- Tablas ----
+               No se les toca el alto: Streamlit ya lo calcula y hace scroll
+               interno; forzar un max-height recortaba filas sin dar barra
+               para llegar a ellas. */
+            [data-testid="stDataFrame"] { border-radius: 10px; }
+
+            /* ---- Imágenes e iframes nunca más anchos que la pantalla ----
+               El dashboard embebido venía con height=800 fijo, que en un
+               teléfono obligaba a un scroll interminable. */
+            [data-testid="stImage"] img { max-width: 100% !important; height: auto !important; }
+            [data-testid="stIFrame"], iframe { max-width: 100% !important; }
+            [data-testid="stIFrame"] { height: 72vh !important; }
+
+            /* ---- Barras de progreso algo más visibles ---- */
+            [data-testid="stProgressBarTrack"] { height: 10px !important; }
+
+            /* ---- Menú lateral ----
+               OJO: no se toca el ancho de [data-testid="stSidebar"]. Para
+               cerrarlo, Streamlit le pone min-width:0 y max-width:0 más un
+               translateX(-anchoGuardado). Si aquí se fija un max-width, al
+               cerrarlo queda una franja del menú pegada en pantalla: el
+               translate la corre, pero el ancho forzado la deja asomando.
+               Streamlit ya lo limita solo a min(600px, 90% de la pantalla). */
+            [data-testid="stSidebarUserContent"] {
+                padding-top: calc(1rem + env(safe-area-inset-top, 0px)) !important;
+                padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px)) !important;
+            }
+            /* El aspa de cerrar debe quedar siempre alcanzable */
+            [data-testid="stSidebarCollapseButton"] button {
+                min-width: 40px !important;
+                min-height: 40px !important;
+            }
+            .sidebar-header { padding-bottom: 16px; margin-bottom: 14px; }
+            .sidebar-brand { font-size: 16px; }
+            /* Navegación: cada módulo como fila táctil de 50px */
+            [data-testid="stSidebar"] [data-testid="stRadio"] > div[role="radiogroup"] > label {
+                min-height: 50px !important;
+                padding: 12px 14px !important;
+            }
+            div[data-testid="stRadio"] label p { font-size: 14.5px !important; }
+
+            /* ---- Cabecera de la lista de asistencia: sólo tiene sentido
+                   con las tres columnas lado a lado ---- */
+            .asistencia-header-row { display: none; }
+
+            /* ---- Login (su CSS propio se inyecta después y manda) ---- */
+            .login-wrapper { padding-top: 50px; }
+            .login-card { padding: 25px 15px 10px 15px; }
+            .login-title { font-size: 18px !important; margin-top: 5px; }
+            .login-subtitle { font-size: 12px !important; }
+        }
+
+        /* ---------------- TELÉFONO (st.columns ya apilado) ---------------- */
+        @media (max-width: 640px) {
+
+            /* ---- Una columna por fila ----
+               No se fuerza el ancho de las columnas a mano: basta con no
+               pisar el min-width de Streamlit (ver el @media de arriba) y
+               él las apila solo. Hacerlo a la fuerza aquí tendría más
+               especificidad que los ajustes por componente de cada página
+               (los accesos rápidos del profesor, los filtros, las filas de
+               asistencia) y rompería los que a propósito van de a dos. */
+            [data-testid="stMain"] [data-testid="stHorizontalBlock"] {
+                flex-wrap: wrap !important;
+                /* El gap de 1.25rem estaba pensado como separación
+                   horizontal; al apilarse se vuelve vertical y estira
+                   muchísimo cada vista. */
+                gap: 0.55rem !important;
+            }
+
+            /* ---- Métricas de a dos por fila ----
+               Apiladas de a una (4 métricas = 4 pantallazos) no se podían
+               comparar. En rejilla de 2 se leen de un vistazo. */
+            [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) {
+                display: flex !important;
+                flex-wrap: wrap !important;
+                gap: 8px !important;
+            }
+            [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"] {
+                flex: 1 1 calc(50% - 4px) !important;
+                width: calc(50% - 4px) !important;
+                min-width: calc(50% - 4px) !important;
+            }
+            [data-testid="stMetric"] { padding: 11px 12px; border-radius: 11px; }
+            [data-testid="stMetricLabel"] p { font-size: 11.5px !important; line-height: 1.3 !important; }
+            [data-testid="stMetricValue"] { font-size: 21px !important; }
+            [data-testid="stMetricDelta"] { font-size: 11.5px !important; }
+            [data-testid="stMetricDelta"] svg { width: 14px !important; height: 14px !important; }
+
+            /* ---- Tarjetas de resumen propias de las páginas ---- */
+            .stats-card { padding: 12px; border-radius: 12px; }
+            .stats-row { gap: 8px; }
+            .stats-item { font-size: 14px; }
+            .total-recaudado {
+                text-align: center;
+                font-size: 15px;
+                padding: 12px;
+                border-radius: 12px;
+            }
+
+            /* Chip de usuario algo más chico aún */
+            .topbar-chip { font-size: 10.5px; max-width: calc(100vw - 70px); }
+
+            /* Separadores con menos aire: cada st.markdown("---") sumaba
+               casi 3rem de hueco muerto. */
+            [data-testid="stMain"] hr { margin: 0.7rem 0 !important; }
+
+            /* Subida de archivos (comprobantes) usable con una mano */
+            [data-testid="stFileUploaderDropzone"] {
+                flex-direction: column !important;
+                align-items: stretch !important;
+                gap: 8px !important;
+                padding: 14px 12px !important;
+                text-align: center;
+            }
+            [data-testid="stFileUploaderDropzone"] button {
+                width: 100% !important;
+                min-height: 44px !important;
+            }
+        }
+
 
         </style>
         """,

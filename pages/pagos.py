@@ -579,8 +579,10 @@ def render_pagos() -> None:
                 with st.container(border=True):
                     mes_nombre = MESES[comp['mes'] - 1]
                     
-                    c1, c2 = st.columns([2, 1])
-                    with c1:
+                    # Imagen a la izquierda: al apilarse en celular queda ARRIBA
+                    # de los botones de aprobar/rechazar, para no decidir a ciegas.
+                    c_img, c_info = st.columns([1, 2])
+                    with c_info:
                         st.markdown(f"#### {comp['jugador_nombre']}")
                         st.write(f"**Apoderado:** {comp['apoderado_nombre']} ({comp['apoderado_telefono']})")
                         st.write(f"**Correspondiente a:** {mes_nombre} {comp['anio']}")
@@ -642,7 +644,7 @@ def render_pagos() -> None:
                                             st.session_state.msg_pago_exito = f"Comprobante rechazado. El apoderado podrá subir uno nuevo."
                                             st.rerun()
 
-                    with c2:
+                    with c_img:
                         if comp.get('imagen_url'):
                             st.image(comp['imagen_url'], caption="Comprobante Subido", use_container_width=True)
                         else:

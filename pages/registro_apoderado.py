@@ -35,6 +35,30 @@ def render_registro_apoderado(token: str) -> None:
         box-shadow: 0 30px 70px rgba(0,0,0,0.5) !important;
     }
     [data-testid="stSidebar"] { display: none !important; }
+    /* Esta pantalla no tiene menu: el boton flotante para abrirlo solo
+       mostraba un panel vacio (el CSS global lo fuerza visible para el
+       resto de la app, asi que hay que apagarlo aqui). */
+    [data-testid="stExpandSidebarButton"],
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="stSidebarCollapsedControl"],
+    [data-testid="collapsedControl"] { display: none !important; }
+
+    /* ---- Celular: el apoderado abre esta pagina desde el link del
+       correo, casi siempre en el telefono. Con 44px de padding por lado
+       quedaban menos de 280px utiles para el formulario. ---- */
+    @media (max-width: 640px) {
+        div.block-container {
+            max-width: 100% !important;
+            margin: 14px auto 28px auto !important;
+            padding: 22px 18px 24px 18px !important;
+            border-radius: 16px !important;
+            box-shadow: 0 12px 30px rgba(0,0,0,0.35) !important;
+        }
+        /* 16px evita que Safari haga zoom al enfocar un campo */
+        div.block-container input { font-size: 16px !important; }
+        div.block-container [data-baseweb="input"] { min-height: 44px !important; }
+        div.block-container button { min-height: 44px !important; }
+    }
     </style>
     """, unsafe_allow_html=True)
 

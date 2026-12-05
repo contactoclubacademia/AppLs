@@ -453,8 +453,31 @@ div[data-testid="stDateInput"] input {
     }
     .asist-player-cell { gap: 10px; padding: 6px 0 2px 0; }
     .asist-avatar { width: 34px; height: 34px; font-size: 12px; }
-    .asist-player-text { font-size: 14px; }
-    .asist-player-rut { display: block; font-size: 12px; }
+    .asist-player-text { font-size: 14px; width: 100%; }
+    .asist-player-rut { font-size: 12px; }
+
+    /* ---- Alto real de la columna del nombre ----
+       Streamlit calcula el alto de esa columna como si el RUT (o el
+       subtítulo del profesor) no ocupara su propia línea: la caja quedaba
+       de una línea, el texto sobresalía por abajo y el control de estado
+       de la fila siguiente lo tapaba a media altura (se veía el RUT
+       cortado por la mitad). Se reserva el alto de las dos líneas y se
+       limita cada una a una sola línea, así ese alto es siempre exacto por
+       largo que sea el nombre. Sólo en las filas de jugador/profesor, que
+       son las que llevan el control de estado: la cabecera de la tarjeta
+       usa el mismo tipo de fila y no debe ganar ese hueco. */
+    .st-key-asist_roster_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) > [data-testid="stColumn"]:nth-child(1),
+    .st-key-asist_prof_card [data-testid="stHorizontalBlock"]:has([data-testid="stButtonGroup"]) > [data-testid="stColumn"]:nth-child(1) {
+        min-height: 52px !important;
+    }
+    .asist-player-name,
+    .asist-player-rut,
+    .asist-prof-sub {
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
     .st-key-asist_roster_card button[data-testid^="stBaseButton-segmented_control"],
     .st-key-asist_prof_card button[data-testid^="stBaseButton-segmented_control"] {
         min-height: 42px !important;

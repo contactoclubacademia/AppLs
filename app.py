@@ -65,7 +65,11 @@ def _render_topbar() -> None:
     user = st.session_state.user
     nombre_safe = html_escape(str(user['nombre']))
     rol_safe = html_escape(str(user['rol']))
+    # .mobile-appbar es la franja fija que en celular queda detras del boton
+    # del menu y del chip de usuario, para que el contenido no se vea pasar
+    # por debajo al hacer scroll. En escritorio no se dibuja (display:none).
     st.markdown(f"""
+        <div class="mobile-appbar"></div>
         <div class="topbar-chip">
             <span class="topbar-dot"></span>{nombre_safe} · {rol_safe}
         </div>
