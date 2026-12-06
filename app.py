@@ -33,11 +33,44 @@ ARQUITECTURA MODULAR
 =============================================================================
 """
 
+import json
+
 import streamlit as st
+import streamlit.components.v1 as components
 from html import escape as html_escape
 
 from backend.database import autenticar_usuario
 from ui.estilos import inject_css
+
+
+def _auto_cerrar_sidebar_movil(seleccion: str) -> None:
+    """Cierra el panel lateral al cambiar de seccion, solo en celular (<=768px).
+
+    Streamlit no permite colapsar el sidebar desde Python. Se compara la
+    seleccion actual con la anterior (guardada en el window padre): cuando
+    cambia y la pantalla es de celular, se pulsa el boton de colapsar. Corre
+    dentro del iframe del componente, despues del rerun, para que el colapso
+    se mantenga; en PC no hace nada.
+    """
+    components.html(
+        f"""
+<script>
+(function() {{
+    var win = window.parent, doc = win.document;
+    var actual = {json.dumps(str(seleccion))};
+    if (win.__navPrev === undefined) {{ win.__navPrev = actual; return; }}
+    if (win.__navPrev !== actual) {{
+        win.__navPrev = actual;
+        if (win.innerWidth <= 768) {{
+            var b = doc.querySelector('[data-testid="stSidebarCollapseButton"] button');
+            if (b) b.click();
+        }}
+    }}
+}})();
+</script>
+""",
+        height=0,
+    )
 
 # =============================================================================
 # CONFIGURACION GENERAL DE LA APP
@@ -179,6 +212,14 @@ def render_sidebar() -> str:
 
         st.session_state.current_page = seleccion
 
+        # En celular, cerrar el panel lateral solo al elegir una seccion (en PC
+        # queda abierto). Streamlit no expone una API para colapsar el sidebar,
+        # asi que se detecta el cambio de seleccion desde el componente y se
+        # pulsa el boton de colapsar. Va dentro del componente (no en un
+        # st.markdown con <script>, que Streamlit no ejecuta) y corre despues
+        # del rerun, cuando el colapso ya se mantiene.
+        _auto_cerrar_sidebar_movil(seleccion)
+
         st.markdown("<div class='sidebar-spacer'></div>", unsafe_allow_html=True)
         
         # Opciones extra
@@ -197,11 +238,6 @@ def render_sidebar() -> str:
             except Exception:
                 pass
             st.rerun()
-
-        st.markdown(
-            '<p class="sidebar-footer-note">Fuente de datos: Supabase (Remota)</p>',
-            unsafe_allow_html=True,
-        )
 
     return st.session_state.current_page
 

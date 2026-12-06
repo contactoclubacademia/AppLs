@@ -49,6 +49,14 @@ def inject_css() -> None:
             z-index: 999999 !important;
             margin-top: 12px !important;
             margin-left: 10px !important;
+            /* El boton vive dentro del stHeader (altura 0) y su contenedor
+               queda tirado a top:-20, asi que el boton caia en top:-8,
+               recortado contra el borde superior. En ese layout flex el
+               margin-top no lo mueve; se baja con position:relative + top
+               para dejarlo a ~16px del borde, bien separado. En celular el
+               bloque responsive lo pasa a position:fixed y manda el. */
+            position: relative !important;
+            top: 24px !important;
         }
         [data-testid="stSidebarCollapseButton"] {
             visibility: visible !important;
@@ -427,6 +435,20 @@ def inject_css() -> None:
         .asistencia-divider { border: none; border-top: 1px solid #EDEDED; margin: 2px 0 4px 0; }
 
         div[data-testid="stAlert"] { border-radius: 10px; }
+
+        /* ==================== CARGA DE ARCHIVOS: TEXTO EN ESPAÑOL ====================
+           El boton del cargador de archivos de Streamlit viene en ingles
+           ("Upload"). No hay API para traducirlo, asi que se oculta la etiqueta
+           (solo el texto, no el icono) y se escribe en español con ::after.
+           El icono es un glifo aparte (stIconMaterial), por eso no se toca. */
+        [data-testid="stFileUploaderDropzone"] [data-testid="stMarkdownContainer"] p {
+            font-size: 0 !important;
+        }
+        [data-testid="stFileUploaderDropzone"] [data-testid="stMarkdownContainer"] p::after {
+            content: "Subir archivo";
+            font-size: 0.875rem;
+            font-weight: 600;
+        }
 
         /* ==================== STATS CARDS ==================== */
         .stats-card {
