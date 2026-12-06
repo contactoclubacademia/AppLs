@@ -501,6 +501,22 @@ div[data-testid="stDateInput"] input {
     }
     .asist-footer-count { text-align: center; padding-bottom: 4px; }
 }
+
+/* Filtros del historial: se quedan en rejilla de 2 por fila tambien en celular,
+   en vez de apilarse a lo ancho como el resto de columnas. Ocupan menos alto y
+   dejan mas espacio a la tabla. Pisa la regla global de apilado (0,2,0) con mas
+   especificidad y !important. Va a 768px para cubrir toda la franja movil. */
+@media (max-width: 768px) {
+    .st-key-hist_filtros [data-testid="stHorizontalBlock"] {
+        flex-wrap: nowrap !important;
+        gap: 0.5rem !important;
+    }
+    .st-key-hist_filtros [data-testid="stColumn"] {
+        flex: 1 1 0 !important;
+        min-width: 0 !important;
+        width: auto !important;
+    }
+}
 </style>
 """
 
@@ -659,9 +675,15 @@ def _render_tomar_asistencia(categorias: list) -> None:
     with c_hor:
         _render_horario_popover(cat_id, cat_nombre)
 
-    jugadores = sorted(obtener_jugadores(cat_id), key=lambda x: x.get("nombre", "").lower())
+    # Solo jugadores ACTIVOS: a un jugador inactivo no se le pasa lista. Asi la
+    # "Total Plantilla" coincide con el conteo de la pantalla de Categorias, que
+    # tambien cuenta solo activos.
+    jugadores = sorted(
+        (j for j in obtener_jugadores(cat_id) if j.get("estado", "Activo") == "Activo"),
+        key=lambda x: x.get("nombre", "").lower(),
+    )
     if not jugadores:
-        st.info(f"No hay jugadores registrados en la categoría {cat_nombre}.")
+        st.info(f"No hay jugadores activos en la categoría {cat_nombre}.")
         return
 
     _sincronizar_borrador(cat_id, fecha_str, jugadores)
@@ -795,39 +817,66 @@ def _render_historial_asistencia(categorias: list) -> None:
 
         mes_actual = date.today().month
         anio_actual = date.today().year
-        cf1, cf2, cf3 = st.columns([1, 1, 1.4])
-        with cf1:
-            mes_str = st.selectbox("Mes", MESES, index=mes_actual - 1, key="hist_mes_sel")
-        with cf2:
-            anio_str = st.selectbox("Año", [anio_actual, anio_actual - 1], key="hist_anio_sel")
-        with cf3:
-            cat_hist = st.selectbox(
-                "Categoría",
-                ["Todas"] + categorias,
-                format_func=lambda x: x["nombre"] if isinstance(x, dict) else x,
-                key="hist_cat",
+        # El filtro por categoria solo tiene sentido con mas de una: un profesor
+        # con una sola categoria asignada no debe verlo.
+        multi_cat = len(categorias) > 1
+
+        # Filtros en rejilla compacta (2 por fila, tambien en celular gracias al
+        # CSS de .st-key-hist_filtros), para ocupar menos alto y dejar mas sitio
+        # a la tabla. Fila 1: Mes y Año. Fila 2: Categoria y el buscador de
+        # jugador; el buscador necesita los datos ya cargados, asi que su columna
+        # se rellena mas abajo.
+        with st.container(key="hist_filtros"):
+            cf1, cf2 = st.columns(2)
+            with cf1:
+                mes_str = st.selectbox("Mes", MESES, index=mes_actual - 1, key="hist_mes_sel")
+            with cf2:
+                anio_str = st.selectbox("Año", [anio_actual, anio_actual - 1], key="hist_anio_sel")
+
+            cf_buscador = None
+            if multi_cat:
+                cf3, cf4 = st.columns(2)
+                with cf3:
+                    cat_hist = st.selectbox(
+                        "Categoría",
+                        ["Todas"] + categorias,
+                        format_func=lambda x: x["nombre"] if isinstance(x, dict) else x,
+                        key="hist_cat",
+                    )
+                cf_buscador = cf4
+            else:
+                # Con una sola categoria (o ninguna) no hay nada que elegir: los
+                # datos ya vienen acotados a ella y el buscador va a lo ancho.
+                cat_hist = "Todas"
+
+            mes_idx = MESES.index(mes_str) + 1
+            historial_mes = obtener_asistencia_general(mes=mes_idx, anio=int(anio_str))
+
+            if cat_hist != "Todas" and isinstance(cat_hist, dict):
+                historial_mes = [h for h in historial_mes if h.get("categoria") == cat_hist["nombre"]]
+
+            if not historial_mes:
+                st.info("No hay registros de asistencia para los filtros seleccionados.")
+                return
+
+            jugadores_unicos = sorted(
+                {f"{h['jugador_nombre']} - {h['jugador_rut']}" for h in historial_mes}
             )
 
-        mes_idx = MESES.index(mes_str) + 1
-        historial_mes = obtener_asistencia_general(mes=mes_idx, anio=int(anio_str))
+            def _buscador():
+                return st.selectbox(
+                    "Buscar por jugador",
+                    options=jugadores_unicos,
+                    index=None,
+                    placeholder="Todos los jugadores (escribe nombre o RUT)...",
+                    key="hist_jugador_filtro",
+                )
 
-        if cat_hist != "Todas" and isinstance(cat_hist, dict):
-            historial_mes = [h for h in historial_mes if h.get("categoria") == cat_hist["nombre"]]
-
-        if not historial_mes:
-            st.info("No hay registros de asistencia para los filtros seleccionados.")
-            return
-
-        jugadores_unicos = sorted(
-            {f"{h['jugador_nombre']} - {h['jugador_rut']}" for h in historial_mes}
-        )
-        jugador_filtro = st.selectbox(
-            "Buscar por jugador",
-            options=jugadores_unicos,
-            index=None,
-            placeholder="Todos los jugadores (escribe nombre o RUT)...",
-            key="hist_jugador_filtro",
-        )
+            if cf_buscador is not None:
+                with cf_buscador:
+                    jugador_filtro = _buscador()
+            else:
+                jugador_filtro = _buscador()
 
         if jugador_filtro:
             historial_mes = [
@@ -1557,6 +1606,14 @@ _MI_QR_CSS = """
         font-size: 12px;
     }
 }
+
+/* Atajo "Volver al Inicio": solo en celular, para no tener que abrir el panel
+   lateral. En escritorio el menu esta siempre visible, asi que ahi sobra y se
+   oculta. */
+.st-key-miqr_volver_inicio { display: none; }
+@media (max-width: 768px) {
+    .st-key-miqr_volver_inicio { display: block; margin-bottom: 8px; }
+}
 </style>
 """
 
@@ -1606,6 +1663,14 @@ def render_mi_qr_page() -> None:
 
     st.markdown(_MI_QR_CSS, unsafe_allow_html=True)
     st.title(":material/qr_code_2: Mi QR de Asistencia")
+
+    # Atajo al inicio. El CSS lo muestra solo en celular: en el telefono el
+    # menu lateral esta colapsado y asi se vuelve sin tener que abrirlo.
+    with st.container(key="miqr_volver_inicio"):
+        if st.button("Volver al Inicio", icon=":material/home:",
+                     width="stretch", key="btn_miqr_inicio"):
+            st.session_state["_nav_target"] = "Inicio"
+            st.rerun()
 
     pid = user.get("id")
     nombre = user.get("nombre", "Profesor")
@@ -1679,6 +1744,13 @@ def render_asistencia() -> None:
 
     categorias = obtener_categorias()
     rol = st.session_state.user.get("rol")
+
+    # Un profesor solo trabaja con las categorias que tiene asignadas: el resto
+    # no debe aparecer en sus selectores ni filtros. Los datos ya estan
+    # restringidos por RLS; esto alinea la interfaz con ese alcance.
+    if rol == "Profesor":
+        uid = st.session_state.user.get("id")
+        categorias = [c for c in categorias if c.get("profesor_id") == uid]
 
     opciones_vista = ["Tomar Asistencia", "Historial de Asistencia"]
     if rol == "Administrador":

@@ -154,7 +154,12 @@ def actualizar_jugador(id: str, datos_completos: dict) -> bool:
             res_apo = get_supabase().table("dim_apoderado").upsert(apoderado_upd, on_conflict="rut").execute()
             if res_apo.data:
                 datos_completos["apoderado_id"] = res_apo.data[0]["id"]
-            
+
+        # Un jugador inactivo no pertenece a ninguna categoria: al marcarlo
+        # Inactivo se desvincula siempre, por cualquier via que llegue aqui.
+        if datos_completos.get("estado") == "Inactivo":
+            datos_completos["categoria_id"] = None
+
         res = get_supabase().table("dim_jugador").update(datos_completos).eq("id", id).execute()
         if not res.data:
             st.error("No se pudo actualizar (0 filas afectadas).", icon=":material/error:")
@@ -1252,7 +1257,7 @@ def obtener_pagos_apoderado(apoderado_id: str) -> list:
     try:
         from backend.utils import MESES
         res = get_supabase().table("fact_pagos").select(
-            "id, monto, metodo_pago, jugador_id, "
+            "id, monto, metodo_pago, jugador_id, concepto_id, "
             "tpago:dim_tiempo!fact_pagos_fk_tiempo_pago_fkey(fecha), "
             "tperiodo:dim_tiempo!fact_pagos_fk_tiempo_periodo_fkey(mes, anio), "
             "dim_jugador(nombre)"
@@ -1272,6 +1277,7 @@ def obtener_pagos_apoderado(apoderado_id: str) -> list:
                 "anio": t_per.get("anio", 0),
                 "monto": p.get("monto", 0),
                 "metodo_pago": p.get("metodo_pago", ""),
+                "concepto_id": p.get("concepto_id", 1),
             })
         return pagos
     except Exception as e:

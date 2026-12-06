@@ -15,7 +15,7 @@ from datetime import date, datetime
 import pandas as pd
 import streamlit as st
 
-from backend.utils import format_cat, MESES, verificar_permisos
+from backend.utils import clp, format_cat, MESES, verificar_permisos
 from backend.database import (obtener_jugadores, obtener_categorias,
                       guardar_pago, obtener_pagos, actualizar_pago, eliminar_pago,
                       obtener_estado_pagos_mes, obtener_comprobantes_pendientes_admin,
@@ -141,15 +141,15 @@ def render_pagos() -> None:
                             monto_a_pagar = int(float(cargo["monto"]))
                             ya_pagado = float(cargo["pagado"])
                             if cargo["estado"] == "pagado":
-                                st.success(f"Este cobro ya está saldado (${ya_pagado:,.0f}).", icon=":material/check_circle:")
+                                st.success(f"Este cobro ya está saldado (${clp(ya_pagado)}).", icon=":material/check_circle:")
                             elif ya_pagado > 0:
-                                st.info(f"Abonado hasta ahora: ${ya_pagado:,.0f} de ${monto_a_pagar:,}", icon=":material/info:")
-                            st.markdown(f"**Monto del cargo:** ${monto_a_pagar:,}")
+                                st.info(f"Abonado hasta ahora: ${clp(ya_pagado)} de ${clp(monto_a_pagar)}", icon=":material/info:")
+                            st.markdown(f"**Monto del cargo:** ${clp(monto_a_pagar)}")
                         else:
                             monto_a_pagar = int(monto_por_defecto(concepto_sel))
                             st.warning(
                                 f"No hay cargo emitido para este concepto y periodo. "
-                                f"Se usará el precio vigente (${monto_a_pagar:,}).",
+                                f"Se usará el precio vigente (${clp(monto_a_pagar)}).",
                                 icon=":material/warning:",
                             )
                         monto = st.number_input(
@@ -163,13 +163,13 @@ def render_pagos() -> None:
 
                     saldo = int(monto_a_pagar) - int(monto)
                     if monto == 0:
-                        st.warning(f"Aún no se ingresa el monto pagado. Pendiente: ${int(monto_a_pagar):,}", icon=":material/info:")
+                        st.warning(f"Aún no se ingresa el monto pagado. Pendiente: ${clp(int(monto_a_pagar))}", icon=":material/info:")
                     elif saldo > 0:
-                        st.error(f"Debe: ${saldo:,} (pago incompleto)", icon=":material/error:")
+                        st.error(f"Debe: ${clp(saldo)} (pago incompleto)", icon=":material/error:")
                     elif saldo == 0:
                         st.success("Pago completo. No debe nada.", icon=":material/check_circle:")
                     else:
-                        st.info(f"Pagó ${-saldo:,} de más respecto al monto a pagar.", icon=":material/info:")
+                        st.info(f"Pagó ${clp(-saldo)} de más respecto al monto a pagar.", icon=":material/info:")
 
                     guardar_btn = st.button("REGISTRAR PAGO", width="stretch", type="primary", disabled=monto <= 0, key=f"pago_btn_{fk}")
 
@@ -184,9 +184,9 @@ def render_pagos() -> None:
                             "fecha_pago": fecha_pago.strftime("%Y-%m-%d")
                         }
                         if guardar_pago(pago_dict):
-                            estado = "completo" if saldo <= 0 else f"incompleto (debe ${saldo:,})"
+                            estado = "completo" if saldo <= 0 else f"incompleto (debe ${clp(saldo)})"
                             concepto_txt = "Matrícula" if es_matricula else f"la mensualidad de {mes_sel}"
-                            st.session_state.msg_pago_exito = f"Pago de ${monto:,} por {concepto_txt} para el jugador {jugador_sel['nombre']} registrado correctamente ({estado})."
+                            st.session_state.msg_pago_exito = f"Pago de ${clp(monto)} por {concepto_txt} para el jugador {jugador_sel['nombre']} registrado correctamente ({estado})."
                             st.session_state.pago_form_key += 1
                             obtener_pagos.clear()
                             st.rerun()
@@ -258,7 +258,7 @@ def render_pagos() -> None:
                             "Jugador", "RUT", "Categoria", "Mes", "Monto ($)", "Método", "Fecha Pago"
                         ]
 
-                        df_pagos["Monto ($)"] = df_pagos["Monto ($)"].apply(lambda x: f"${x:,}")
+                        df_pagos["Monto ($)"] = df_pagos["Monto ($)"].apply(lambda x: f"${clp(x)}")
 
                         st.dataframe(df_pagos, width="stretch", hide_index=True)
                         
@@ -279,7 +279,7 @@ def render_pagos() -> None:
                         st.markdown(
                             f"""
                             <div class="total-recaudado">
-                                Total Recaudado: <span>${total_recaudado:,}</span>
+                                Total Recaudado: <span>${clp(total_recaudado)}</span>
                             </div>
                             """,
                             unsafe_allow_html=True
@@ -310,7 +310,7 @@ def render_pagos() -> None:
         if not pagos_lista_mod:
             st.info("Aun no hay pagos registrados para modificar en este periodo.")
         else:
-            opciones_pagos = {f"{p['jugador_nombre']} - {p['mes_correspondiente']} ({str(p['fecha_pago']).split('T')[0]}) - ${p['monto']:,}": p for p in pagos_lista_mod}
+            opciones_pagos = {f"{p['jugador_nombre']} - {p['mes_correspondiente']} ({str(p['fecha_pago']).split('T')[0]}) - ${clp(p['monto'])}": p for p in pagos_lista_mod}
             pago_sel_str = st.selectbox(
                 "Buscar Pago a Modificar", 
                 options=list(opciones_pagos.keys()), 
@@ -431,7 +431,7 @@ def render_pagos() -> None:
             )
             precio_hoy = monto_por_defecto(CONCEPTO_MENSUALIDAD)
             if st.button(
-                f"Emitir mensualidad de {mes_nombre} {anio_morosos} a ${precio_hoy:,.0f}",
+                f"Emitir mensualidad de {mes_nombre} {anio_morosos} a ${clp(precio_hoy)}",
                 type="primary", key="btn_generar_cargos_mes",
             ):
                 creados = generar_cargos_mes(anio_morosos, mes_morosos)
@@ -500,9 +500,9 @@ def render_pagos() -> None:
                         mes=mes_nombre,
                         anio=str(anio_morosos),
                         categoria=row.get("categoria", ""),
-                        total_pagado=f"${row['total_pagado']:,.0f}",
-                        falta=f"${falta:,.0f}",
-                        mensualidad=f"${row.get('monto', 0):,.0f}"
+                        total_pagado=f"${clp(row['total_pagado'])}",
+                        falta=f"${clp(falta)}",
+                        mensualidad=f"${clp(row.get('monto', 0))}"
                     )
                 except Exception:
                     msg = plantilla
@@ -526,11 +526,11 @@ def render_pagos() -> None:
                                           ),
                 }
                 if "total_pagado" in cols_extra:
-                    df["total_pagado"] = df["total_pagado"].apply(lambda x: f"${x:,.0f}")
+                    df["total_pagado"] = df["total_pagado"].apply(lambda x: f"${clp(x)}")
                     col_cfg["total_pagado"] = st.column_config.TextColumn("Abonado ($)")
                 if "saldo_pendiente" in cols_extra:
                     # v_estado_cargos ya lo calcula por cargo; no se recalcula aqui
-                    df["saldo_pendiente"] = df["saldo"].apply(lambda x: f"${x:,.0f}")
+                    df["saldo_pendiente"] = df["saldo"].apply(lambda x: f"${clp(x)}")
                     col_cfg["saldo_pendiente"] = st.column_config.TextColumn("Saldo pendiente ($)")
 
                 st.dataframe(
@@ -650,7 +650,7 @@ def render_pagos() -> None:
                     if st.button("Guardar", key=f"btn_precio_{c['id_concepto']}",
                                  width="stretch"):
                         if actualizar_monto_concepto(c["id_concepto"], nuevo_monto):
-                            st.success(f"{c['nombre']} actualizada a ${nuevo_monto:,}.",
+                            st.success(f"{c['nombre']} actualizada a ${clp(nuevo_monto)}.",
                                        icon=":material/check_circle:")
                             st.rerun()
 
@@ -686,7 +686,28 @@ def render_pagos() -> None:
                     st.success("No queda ningún uniforme por entregar.",
                                icon=":material/check_circle:")
                 else:
-                    for m in por_entregar:
+                    # Buscador para encontrar rapido al alumno al entregar el
+                    # uniforme (por nombre, RUT, categoria o apoderado).
+                    q_unif = st.text_input(
+                        "Buscar alumno",
+                        placeholder="Buscar por nombre, RUT, categoría o apoderado...",
+                        label_visibility="collapsed",
+                        key="buscar_unif",
+                    ).strip().lower()
+                    lista_unif = por_entregar
+                    if q_unif:
+                        lista_unif = [
+                            m for m in por_entregar
+                            if q_unif in (
+                                f"{m.get('jugador_nombre','')} {m.get('jugador_rut','')} "
+                                f"{m.get('categoria','')} {m.get('apoderado_nombre','')}"
+                            ).lower()
+                        ]
+                        st.caption(f"{len(lista_unif)} resultado(s) para «{q_unif}».")
+                    if not lista_unif:
+                        st.info("Ningún alumno coincide con la búsqueda.",
+                                icon=":material/search_off:")
+                    for m in lista_unif:
                         cu1, cu2 = st.columns([3, 1], vertical_alignment="center")
                         with cu1:
                             st.markdown(
@@ -731,9 +752,9 @@ def render_pagos() -> None:
                         "Jugador": m["jugador_nombre"],
                         "Categoría": m["categoria"],
                         "Apoderado": m["apoderado_nombre"],
-                        "Monto": f"${m['monto']:,.0f}",
-                        "Abonado": f"${m['pagado']:,.0f}",
-                        "Saldo": f"${m['saldo']:,.0f}",
+                        "Monto": f"${clp(m['monto'])}",
+                        "Abonado": f"${clp(m['pagado'])}",
+                        "Saldo": f"${clp(m['saldo'])}",
                     } for m in pendientes])
                     st.dataframe(df_pend, hide_index=True, width="stretch")
 
@@ -746,9 +767,38 @@ def render_pagos() -> None:
         if not pendientes:
             st.info("No hay comprobantes pendientes de revisión.")
         else:
-            st.success(f"Tienes {len(pendientes)} comprobante(s) pendiente(s) de revisión.")
-            
-            for comp in pendientes:
+            # Orden y filtro por fecha de envio. Por defecto los mas antiguos
+            # primero (los que llevan mas tiempo esperando), con opcion de
+            # invertir el orden o de ver solo los de un dia concreto.
+            oc1, oc2 = st.columns(2)
+            with oc1:
+                orden_comp = st.selectbox(
+                    "Ordenar",
+                    ["Más antiguos primero", "Más recientes primero"],
+                    key="comp_orden",
+                )
+            with oc2:
+                fechas_env = sorted(
+                    {str(c.get("creado_en", ""))[:10] for c in pendientes if c.get("creado_en")}
+                )
+                fecha_filtro = st.selectbox(
+                    "Filtrar por fecha de envío",
+                    ["Todas"] + fechas_env,
+                    key="comp_fecha_filtro",
+                )
+
+            vista_comp = sorted(pendientes, key=lambda c: str(c.get("creado_en", "")))
+            if orden_comp == "Más recientes primero":
+                vista_comp = list(reversed(vista_comp))
+            if fecha_filtro != "Todas":
+                vista_comp = [
+                    c for c in vista_comp
+                    if str(c.get("creado_en", ""))[:10] == fecha_filtro
+                ]
+
+            st.success(f"Tienes {len(vista_comp)} comprobante(s) pendiente(s) de revisión.")
+
+            for comp in vista_comp:
                 with st.container(border=True):
                     mes_nombre = MESES[comp['mes'] - 1]
                     

@@ -27,7 +27,7 @@ from backend.cobros import (CONCEPTO_MATRICULA, CONCEPTO_MENSUALIDAD,
                             PERIODO_NO_APLICA, matricula_pagada,
                             obtener_cargos_jugador, obtener_entregas_uniforme,
                             periodo_de)
-from backend.utils import MESES
+from backend.utils import MESES, clp
 
 
 _DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
@@ -438,14 +438,14 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
                 clase, estado = "pagado", "Pagado"
             elif cargo_mes is not None and cargo_mes["estado"] == "parcial":
                 clase, estado = "abono", "Abono"
-                monto_txt = f"${float(cargo_mes['pagado']):,.0f} de ${float(cargo_mes['monto']):,.0f}"
+                monto_txt = f"${clp(float(cargo_mes['pagado']))} de ${clp(float(cargo_mes['monto']))}"
             elif key in pendiente_set:
                 clase, estado = "revision", "En revisión"
             elif key in rechazado_map:
                 clase, estado = "rechazado", "Rechazado"
             elif cargo_mes is not None:
                 clase, estado = "impago", "Sin pagar"
-                monto_txt = f"${float(cargo_mes['monto']):,.0f}"
+                monto_txt = f"${clp(float(cargo_mes['monto']))}"
             elif idx + 1 <= mes_actual:
                 clase, estado = "futuro", "Sin cobro"
             else:
@@ -483,10 +483,46 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
     # ---------- Formulario de subida de comprobante ----------
     _render_form_comprobante(apoderado_id, jugador)
 
-    # ---------- Historial de comprobantes enviados ----------
+    # ---------- Comprobantes enviados e historial de pagos ----------
+    # La matricula usa el periodo "No aplica" (año 1900), asi que para agrupar y
+    # etiquetar un pago de matricula se usa el año real del pago, no el periodo.
+    def _anio_pago(p):
+        if p.get("concepto_id") == CONCEPTO_MATRICULA:
+            return int((str(p.get("fecha_pago") or "")[:4]) or 0)
+        return p.get("anio", 0)
+
+    def _etiqueta_pago(p):
+        if p.get("concepto_id") == CONCEPTO_MATRICULA:
+            return "Matrícula"
+        return f"{p['mes_nombre']} {p['anio']}"
+
+    # Filtro por año: evita listas larguisimas y deja cada mes claro. Dentro de
+    # un año los comprobantes/pagos ya son pocos, asi que no hace falta paginar.
+    anio_sel_hist = None
+    if comp_jug or pagos_jug:
+        anios_hist = sorted(
+            {c["anio"] for c in comp_jug if c.get("anio")}
+            | {_anio_pago(p) for p in pagos_jug if _anio_pago(p)},
+            reverse=True,
+        )
+        if len(anios_hist) > 1:
+            anio_sel_hist = st.selectbox(
+                "Ver pagos y comprobantes del año",
+                anios_hist,
+                index=0,
+                key="portal_hist_anio",
+            )
+        elif anios_hist:
+            anio_sel_hist = anios_hist[0]
+
+    # ---------- Comprobantes enviados ----------
     if comp_jug:
-        st.markdown("#### Comprobantes enviados")
-        for c in comp_jug:
+        comp_ver = [c for c in comp_jug
+                    if anio_sel_hist is None or c.get("anio") == anio_sel_hist]
+        st.markdown(f"#### Comprobantes enviados ({len(comp_ver)})")
+        if not comp_ver:
+            st.caption("No hay comprobantes para el año seleccionado.")
+        for c in comp_ver:
             etiqueta = ("Matrícula" if c.get("concepto_id") == CONCEPTO_MATRICULA
                         else f"{_mes_nombre(c['mes'])} {c['anio']}")
             with st.expander(
@@ -510,11 +546,15 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
 
     # ---------- Historial de pagos aprobados ----------
     if pagos_jug:
-        st.markdown("#### Historial de pagos aprobados")
-        for p in pagos_jug:
+        pagos_ver = [p for p in pagos_jug
+                     if anio_sel_hist is None or _anio_pago(p) == anio_sel_hist]
+        st.markdown(f"#### Historial de pagos aprobados ({len(pagos_ver)})")
+        if not pagos_ver:
+            st.caption("No hay pagos para el año seleccionado.")
+        for p in pagos_ver:
             st.markdown(
-                f":material/check_circle: **{p['mes_nombre']} {p['anio']}** — "
-                f"${p['monto']:,.0f} — {p['metodo_pago'] or 'Sin método'} — "
+                f":material/check_circle: **{_etiqueta_pago(p)}** — "
+                f"${clp(p['monto'])} — {p['metodo_pago'] or 'Sin método'} — "
                 f"Pagado el {p['fecha_pago']}"
             )
 
@@ -538,19 +578,19 @@ def _render_matricula_uniforme(jugador: dict, cargo_matricula) -> None:
                 st.caption("Sin matrícula registrada. Consulta con la academia.")
             elif cargo_matricula["estado"] == "pagado":
                 st.success(
-                    f"**Matrícula pagada** — ${float(cargo_matricula['monto']):,.0f}",
+                    f"**Matrícula pagada** — ${clp(float(cargo_matricula['monto']))}",
                     icon=":material/check_circle:",
                 )
             elif cargo_matricula["estado"] == "parcial":
                 st.warning(
-                    f"**Matrícula con abono** — ${float(cargo_matricula['pagado']):,.0f} "
-                    f"de ${float(cargo_matricula['monto']):,.0f}. "
-                    f"Falta ${float(cargo_matricula['saldo']):,.0f}.",
+                    f"**Matrícula con abono** — ${clp(float(cargo_matricula['pagado']))} "
+                    f"de ${clp(float(cargo_matricula['monto']))}. "
+                    f"Falta ${clp(float(cargo_matricula['saldo']))}.",
                     icon=":material/payments:",
                 )
             else:
                 st.error(
-                    f"**Matrícula pendiente** — ${float(cargo_matricula['monto']):,.0f}",
+                    f"**Matrícula pendiente** — ${clp(float(cargo_matricula['monto']))}",
                     icon=":material/error:",
                 )
 
