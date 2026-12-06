@@ -49,11 +49,21 @@ def render_plantillas() -> None:
             m1.metric("Total Jugadores", len(jugadores_todos))
             m2.metric("Categorias activas", len(categorias))
             activos = len([j for j in jugadores_todos if j.get("estado") != "Inactivo"])
-            m3.metric("Jugadores Activos", activos)
+            inactivos = len(jugadores_todos) - activos
+            # La 3a tarjeta se adapta al filtro de Estado elegido. Se lee el
+            # valor guardado del selectbox (que abajo lleva key); en el primer
+            # render aun no existe, asi que por defecto muestra los activos.
+            estado_sel = st.session_state.get("pl_filtro_estado", "Activos")
+            if estado_sel == "Inactivos":
+                m3.metric("Jugadores Inactivos", inactivos)
+            elif estado_sel == "Todos":
+                m3.metric("Jugadores (Todos)", len(jugadores_todos))
+            else:
+                m3.metric("Jugadores Activos", activos)
 
             c_f1, c_f2 = st.columns(2)
             with c_f1:
-                filtro_estado = st.selectbox("Estado", ["Activos", "Inactivos", "Todos"])
+                filtro_estado = st.selectbox("Estado", ["Activos", "Inactivos", "Todos"], key="pl_filtro_estado")
             with c_f2:
                 filtro_categoria = st.selectbox("Filtrar por categoria", ["Todas"] + categorias, format_func=format_cat)
 

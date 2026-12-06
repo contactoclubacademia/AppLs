@@ -111,17 +111,27 @@ div.block-container [data-testid="stColumn"] > div,
     to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* ── Panel de marca (izquierda) ── */
+/* ── Panel de marca (izquierda) ──
+   El degradado oscuro se pinta sobre la COLUMNA (abajo), no solo sobre este
+   panel, para que llene toda la altura del card aunque el lado del formulario
+   crezca (p. ej. al aparecer un error). Antes el panel no estiraba y quedaba
+   una franja blanca abajo a la izquierda. El panel queda transparente para no
+   superponer dos degradados. */
 .st-key-login_brand {
     flex: 1 1 auto !important;
     height: 100% !important;
-    background:
-        radial-gradient(circle at 50% 35%, rgba(200,16,46,0.24) 0%, transparent 60%),
-        linear-gradient(160deg, #1A1A1E 0%, #0E0E11 100%) !important;
+    background: transparent !important;
     min-height: 450px;
     padding: 36px 32px !important;
     box-sizing: border-box !important;
     display: flex; flex-direction: column; justify-content: center; align-items: center;
+}
+/* La columna izquierda lleva el degradado y rellena cualquier hueco. */
+div.block-container [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:first-child,
+[data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:first-child {
+    background:
+        radial-gradient(circle at 50% 35%, rgba(200,16,46,0.24) 0%, transparent 60%),
+        linear-gradient(160deg, #1A1A1E 0%, #0E0E11 100%) !important;
 }
 .login-brand-logo {
     width: 148px; max-width: 65%; height: auto;
