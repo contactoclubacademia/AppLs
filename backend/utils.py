@@ -19,6 +19,18 @@ def format_cat(cat):
     return cat
 
 
+def clp(valor) -> str:
+    """Formatea un monto con punto como separador de miles (formato chileno).
+
+    Ej: 29000 -> "29.000". Pensado para usarse con el signo $ aparte, p. ej.
+    f"${clp(monto)}". Si el valor no es numérico, se devuelve tal cual.
+    """
+    try:
+        return f"{float(valor):,.0f}".replace(",", ".")
+    except (TypeError, ValueError):
+        return str(valor)
+
+
 def validar_rut(rut: str) -> bool:
     """
     Valida un RUT chileno.
