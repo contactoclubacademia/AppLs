@@ -1262,6 +1262,7 @@ def _procesar_imagen_qr_profesor(
     fecha_sel: date,
     profesores_map: dict,
     asistencia_actual: dict,
+    profs_con_clase: set[str] | None = None,
 ) -> None:
     """Decodifica un QR de profesor desde una imagen y registra su asistencia."""
     frame_hash = hashlib.sha256(img_bytes).hexdigest()
@@ -1278,7 +1279,9 @@ def _procesar_imagen_qr_profesor(
         st.rerun()
         return
 
-    _procesar_texto_qr_profesor(texto_qr, fecha_sel, profesores_map, asistencia_actual)
+    _procesar_texto_qr_profesor(
+        texto_qr, fecha_sel, profesores_map, asistencia_actual, profs_con_clase=profs_con_clase
+    )
 
 
 def _procesar_texto_qr_profesor(
@@ -1286,141 +1289,157 @@ def _procesar_texto_qr_profesor(
     fecha_sel: date,
     profesores_map: dict,
     asistencia_actual: dict,
+    ts_lectura: int | None = None,
+    profs_con_clase: set[str] | None = None,
 ) -> None:
-    """Valida el contenido de un QR ya decodificado y marca al profesor Presente.
+    """Valida el contenido de un QR decodificado, marca Presente y dispara confirmación inmediata."""
+    import time as _time
+    nonce = ts_lectura or int(_time.time() * 1000)
 
-    Se separa de la lectura de la imagen porque el escáner en vivo decodifica
-    en el navegador y entrega directamente el texto, sin pasar por una foto.
-    """
     res_val = validar_codigo_qr_profesor_detallado(texto_qr)
     if not res_val["valido"]:
         if res_val["motivo"] == "expirado":
-            st.session_state["qr_scan_feedback"] = (
-                "warning",
-                "Este código QR expiró (se renueva automáticamente cada 2 minutos). Pídele al profesor que muestre su QR actualizado.",
-            )
+            msg = "Este código QR expiró (se renueva cada 2 minutos). Pídele al profesor su QR actualizado."
+            st.session_state["qr_scan_feedback"] = ("warning", msg)
+            st.session_state["qr_overlay_feedback"] = {"type": "warning", "text": "QR expirado · Pide el actualizado", "nonce": nonce}
         else:
-            st.session_state["qr_scan_feedback"] = (
-                "error",
-                "El código QR escaneado no pertenece a una credencial válida de Academia La Serena.",
-            )
+            msg = "El código QR escaneado no pertenece a una credencial válida de Academia La Serena."
+            st.session_state["qr_scan_feedback"] = ("error", msg)
+            st.session_state["qr_overlay_feedback"] = {"type": "error", "text": "QR no válido", "nonce": nonce}
         st.rerun()
         return
 
     pid = res_val["profesor_id"]
-
     prof = profesores_map.get(pid)
     if not prof:
-        st.session_state["qr_scan_feedback"] = (
-            "error",
-            "El QR es válido, pero el profesor no se encuentra activo en el sistema.",
-        )
+        msg = "El QR es válido, pero el profesor no se encuentra activo en el sistema."
+        st.session_state["qr_scan_feedback"] = ("error", msg)
+        st.session_state["qr_overlay_feedback"] = {"type": "error", "text": "Profesor no encontrado", "nonce": nonce}
         st.rerun()
         return
 
     nombre_prof = prof.get("nombre", "Profesor")
     fecha_str = fecha_sel.strftime("%Y-%m-%d")
     fecha_fmt = fecha_sel.strftime("%d/%m/%Y")
+    sin_clase_hoy = profs_con_clase is not None and pid not in profs_con_clase
 
     if asistencia_actual.get(pid) == "Presente":
-        st.session_state["qr_scan_feedback"] = (
-            "info",
-            f"**{nombre_prof}** ya estaba marcado como **Presente** para el {fecha_fmt}.",
-        )
+        extra = " (sin clases programadas hoy)" if sin_clase_hoy else ""
+        msg = f"**{nombre_prof}** ya estaba marcado como **Presente** para el {fecha_fmt}{extra}."
+        st.session_state["qr_scan_feedback"] = ("info", msg)
+        st.session_state["qr_overlay_feedback"] = {"type": "info", "text": f"Ya estaba presente: {nombre_prof}", "nonce": nonce}
         st.rerun()
         return
 
     if registrar_asistencia_profesor_individual(fecha_str, pid, estado="Presente"):
         st.session_state.pop("asist_prof_ctx", None)
-        st.session_state["qr_scan_feedback"] = (
-            "success",
-            f"Asistencia registrada: **{nombre_prof}** marcado como **Presente** ({fecha_fmt}).",
-        )
+        if sin_clase_hoy:
+            msg = (
+                f"Asistencia registrada como **Presente** para **{nombre_prof}** ({fecha_fmt}), "
+                "pero **no tenía clases programadas hoy** (reemplazo, partido o reunión)."
+            )
+            st.session_state["qr_scan_feedback"] = ("warning", msg)
+            st.session_state["qr_overlay_feedback"] = {
+                "type": "warning",
+                "text": f"✓ Presente: {nombre_prof} (sin clases hoy)",
+                "nonce": nonce,
+            }
+        else:
+            msg = f"Asistencia registrada: **{nombre_prof}** marcado como **Presente** ({fecha_fmt})."
+            st.session_state["qr_scan_feedback"] = ("success", msg)
+            st.session_state["qr_overlay_feedback"] = {
+                "type": "success",
+                "text": f"✓ Presente: {nombre_prof}",
+                "nonce": nonce,
+            }
         st.rerun()
 
 
-def _render_escanear_qr_profesores(profesores: list, categorias_por_prof: dict) -> None:
-    """Escáner QR para que el Administrador marque asistencia de profesores."""
-    c_fecha, c_reset = st.columns([1.6, 3.6], vertical_alignment="bottom")
-    with c_fecha:
-        fecha_sel = st.date_input(
-            "Fecha de asistencia",
-            value=date.today(),
-            format="DD/MM/YYYY",
-            key="qr_prof_fecha_sel",
-        )
+def _render_escanear_qr_profesores(profesores: list, categorias: list) -> None:
+    """Escáner QR continuo en vivo para que el Administrador marque asistencia de profesores."""
+    fecha_sel = st.date_input(
+        "Fecha de asistencia",
+        value=date.today(),
+        format="DD/MM/YYYY",
+        key="qr_prof_fecha_sel",
+    )
 
     fecha_str = fecha_sel.strftime("%Y-%m-%d")
+    dia_sem = fecha_sel.isoweekday()  # 1=Lunes .. 7=Domingo
     profesores_map = {p["id"]: p for p in profesores}
     registros_dia = obtener_asistencia_profesores(fecha_str)
     estado_por_prof = {r["profesor_id"]: r.get("estado") for r in registros_dia}
 
+    # Determinar qué profesores tienen bloques horarios programados en el día seleccionado
+    profs_con_clase: set[str] = set()
+    for cat in categorias:
+        pid_cat = cat.get("profesor_id")
+        if not pid_cat:
+            continue
+        horarios = obtener_horarios_categoria(cat["id"])
+        if any(int(h.get("dia_semana", 0)) == dia_sem for h in horarios):
+            profs_con_clase.add(pid_cat)
+
+    # Mostrar confirmación instantánea (toast flotante + tarjeta destacada)
     feedback = st.session_state.pop("qr_scan_feedback", None)
     if feedback:
         tipo, msg = feedback
+        msg_plano = msg.replace("**", "")
         if tipo == "success":
+            st.toast(msg_plano, icon=":material/check_circle:")
             st.success(msg, icon=":material/check_circle:")
         elif tipo == "info":
+            st.toast(msg_plano, icon=":material/info:")
             st.info(msg, icon=":material/info:")
         elif tipo == "warning":
-            st.warning(msg, icon=":material/qr_code_scanner:")
+            st.toast(msg_plano, icon=":material/event_busy:")
+            st.warning(msg, icon=":material/event_busy:")
         else:
+            st.toast(msg_plano, icon=":material/error:")
             st.error(msg, icon=":material/error:")
 
-    cam_ver = st.session_state.get("qr_cam_ver", 0)
-
-    with c_reset:
-        if st.button(
-            "Escanear siguiente profesor",
-            icon=":material/qr_code_scanner:",
-            type="secondary",
-            key="btn_qr_siguiente",
-        ):
-            st.session_state["qr_cam_ver"] = cam_ver + 1
-            st.session_state.pop("qr_last_frame_hash", None)
-            st.rerun()
+    overlay_fb = st.session_state.get("qr_overlay_feedback")
 
     col_cam, col_estado = st.columns([1.3, 1.0], gap="medium")
 
     with col_cam:
         with st.container(border=True):
-            st.markdown("#### :material/qr_code_scanner: Escanear Credencial QR")
-            st.caption("Apunta la cámara al QR del profesor y pulsa el botón para capturar. Su asistencia quedará marcada como Presente.")
+            st.markdown("#### :material/qr_code_scanner: Escáner QR en Vivo")
+            st.caption("Apunta la cámara al QR del profesor: apenas lo detecte quedará marcado como **Presente** automáticamente.")
 
-            # Escaner propio: arranca solo con la camara TRASERA y lee en
-            # cuanto el QR entra en cuadro. st.camera_input no servia aqui
-            # porque abre la frontal (la de selfie) y obliga a pulsar un
-            # boton por cada intento.
-            lectura = escaner_qr(key=f"qr_scan_vivo_{cam_ver}")
+            lectura = escaner_qr(key="qr_scan_vivo_continuo", feedback=overlay_fb)
             if lectura and lectura.get("texto"):
-                # El componente reenvia el mismo QR si sigue en cuadro; el
-                # "ts" distingue lecturas y evita reprocesar en bucle.
                 marca = f"{lectura.get('ts')}:{lectura['texto']}"
                 if st.session_state.get("qr_ultima_lectura") != marca:
                     st.session_state["qr_ultima_lectura"] = marca
                     _procesar_texto_qr_profesor(
-                        lectura["texto"], fecha_sel, profesores_map, estado_por_prof
+                        lectura["texto"],
+                        fecha_sel,
+                        profesores_map,
+                        estado_por_prof,
+                        ts_lectura=lectura.get("ts"),
+                        profs_con_clase=profs_con_clase,
                     )
 
-            # Respaldo: el navegador solo entrega la camara en paginas https
-            # (o localhost), asi que por red local la bloquea. La subida de
-            # imagen queda visible porque en el movil abre la camara trasera
-            # y es el camino que si funciona sin https.
-            st.markdown('<hr class="asist-row-sep">', unsafe_allow_html=True)
-            st.markdown("**Desde el teléfono: toma la foto del QR**")
-            st.caption(
-                "Si el recuadro de la cámara aparece en blanco o pide permiso y no abre, "
-                "es porque el navegador sólo permite la cámara en sitios **https**. "
-                "Usa este botón: al abrirlo puedes elegir **Cámara** y se usa la trasera."
-            )
-            img_subida = st.file_uploader(
-                "Foto del QR (PNG, JPG, WEBP)",
-                type=["png", "jpg", "jpeg", "webp"],
-                label_visibility="collapsed",
-                key=f"qr_upload_prof_{cam_ver}",
-            )
-            if img_subida is not None:
-                _procesar_imagen_qr_profesor(img_subida.getvalue(), fecha_sel, profesores_map, estado_por_prof)
+            with st.expander("¿Problemas con la cámara en vivo? Subir o tomar foto del QR", expanded=False):
+                st.caption(
+                    "Si abriste la app por HTTP en red local o tu navegador bloqueó la cámara en vivo, "
+                    "sube o toma una foto del QR aquí."
+                )
+                img_subida = st.file_uploader(
+                    "Foto del QR (PNG, JPG, WEBP)",
+                    type=["png", "jpg", "jpeg", "webp"],
+                    label_visibility="collapsed",
+                    key="qr_upload_prof_respaldo",
+                )
+                if img_subida is not None:
+                    _procesar_imagen_qr_profesor(
+                        img_subida.getvalue(),
+                        fecha_sel,
+                        profesores_map,
+                        estado_por_prof,
+                        profs_con_clase=profs_con_clase,
+                    )
 
     with col_estado:
         with st.container(border=True):
@@ -1432,6 +1451,7 @@ def _render_escanear_qr_profesores(profesores: list, categorias_por_prof: dict) 
             for p in profesores:
                 pid = p["id"]
                 est = estado_por_prof.get(pid)
+                etiqueta_hor = "" if pid in profs_con_clase else " :gray[(Sin clases hoy)]"
                 if est == "Presente":
                     badge = ":green[**Presente**]"
                     ico = ":material/check_circle:"
@@ -1444,7 +1464,7 @@ def _render_escanear_qr_profesores(profesores: list, categorias_por_prof: dict) 
                 else:
                     badge = ":gray[Sin registrar]"
                     ico = ":material/radio_button_unchecked:"
-                st.markdown(f"{ico} {p.get('nombre', 'Sin Nombre')} — {badge}")
+                st.markdown(f"{ico} {p.get('nombre', 'Sin Nombre')}{etiqueta_hor} — {badge}")
 
         st.info(
             "Por seguridad, el código QR de cada profesor cambia automáticamente cada **2 minutos**. "
@@ -1723,7 +1743,7 @@ def _render_asistencia_profesores(categorias: list) -> None:
     )
 
     if subvista == "Escanear QR":
-        _render_escanear_qr_profesores(profesores, categorias_por_prof)
+        _render_escanear_qr_profesores(profesores, categorias)
     elif subvista == "Historial de Profesores":
         _render_historial_profesores(categorias_por_prof)
     else:
