@@ -9,7 +9,6 @@ Diseno corporativo: contenedores con borde, botones primary, iconos Material.
 
 
 import io
-from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -17,6 +16,263 @@ import streamlit as st
 from backend.database import (obtener_jugadores, obtener_categorias,
                       actualizar_jugador, eliminar_jugador, activar_jugador)
 from backend.utils import format_cat, verificar_permisos
+from backend.plantilla_excel import (generar_plantilla_jugadores,
+                      NOMBRES_COLUMNAS, MAX_FILAS)
+
+
+def _limpiar_valor(valor):
+    """Normaliza un valor de celda a texto limpio para mostrar/editar.
+
+    Convierte 2014.0 -> "2014", NaN/None -> "" y recorta espacios. No inventa
+    datos: lo que está vacío queda vacío.
+    """
+    if valor is None:
+        return ""
+    if isinstance(valor, float):
+        if pd.isna(valor):
+            return ""
+        return str(int(valor)) if valor.is_integer() else str(valor)
+    texto = str(valor).strip()
+    return "" if texto.lower() == "nan" else texto
+
+
+def _celda(row, col, defecto=""):
+    """Lee una celda del DataFrame tolerando NaN/None y la devuelve limpia."""
+    return _limpiar_valor(row.get(col, defecto))
+
+
+def _fila_vacia(row) -> bool:
+    """True si la fila no tiene ningún dato en las columnas de la plantilla."""
+    return all(not _celda(row, col) for col in NOMBRES_COLUMNAS)
+
+
+def _validar_fila(row, cat_map, anio_actual):
+    """Valida UNA fila. TODOS los campos son obligatorios (no se inventa nada).
+
+    Devuelve (jugador_dict | None, motivos). Si motivos tiene algo, el jugador
+    es None y no debe guardarse.
+    """
+    from backend.utils import validar_rut
+
+    nombre_str = _celda(row, "Nombre Completo")
+    rut_str = _celda(row, "RUT (Ej: 12345678-9)")
+    cat_nombre = _celda(row, "Categoria")
+    anio_raw = _celda(row, "Anio Nacimiento")
+    apo_nombre = _celda(row, "Nombre Apoderado")
+    apo_rut = _celda(row, "RUT Apoderado")
+    apo_tel = _celda(row, "Telefono Apoderado")
+    tel_emerg = _celda(row, "Telefono Emergencia")
+    apo_correo = _celda(row, "Correo Apoderado")
+
+    motivos = []
+    if not nombre_str:
+        motivos.append("falta el nombre")
+    if not rut_str:
+        motivos.append("falta el RUT del jugador")
+    elif not validar_rut(rut_str):
+        motivos.append("RUT del jugador inválido (usa 12345678-9, sin puntos)")
+
+    cat_id = cat_map.get(cat_nombre.lower()) if cat_nombre else None
+    if not cat_nombre:
+        motivos.append("falta la categoría")
+    elif cat_id is None:
+        motivos.append(f"la categoría «{cat_nombre}» no existe")
+
+    anio = None
+    if not anio_raw:
+        motivos.append("falta el año de nacimiento")
+    else:
+        try:
+            anio = int(float(anio_raw))
+            if anio < 1990 or anio > anio_actual:
+                motivos.append(f"año fuera de rango (1990-{anio_actual})")
+                anio = None
+        except (ValueError, TypeError):
+            motivos.append("año de nacimiento no es un número")
+
+    if not apo_nombre:
+        motivos.append("falta el nombre del apoderado")
+    if not apo_rut:
+        motivos.append("falta el RUT del apoderado")
+    elif not validar_rut(apo_rut):
+        motivos.append("RUT del apoderado inválido")
+    if not apo_tel:
+        motivos.append("falta el teléfono del apoderado")
+    if not tel_emerg:
+        motivos.append("falta el teléfono de emergencia")
+    if not apo_correo:
+        motivos.append("falta el correo del apoderado")
+    elif "@" not in apo_correo or "." not in apo_correo:
+        motivos.append("el correo del apoderado no es válido")
+
+    if motivos:
+        return None, motivos
+
+    jugador = {
+        "rut": rut_str,
+        "nombre": nombre_str,
+        "fecha_nacimiento": f"{anio}-01-01",
+        "categoria_id": cat_id,
+        "estado": "Activo",
+        "apoderado_nombre": apo_nombre,
+        "apoderado_rut": apo_rut,
+        "apoderado_telefono": apo_tel,
+        "telefono_emergencia": tel_emerg,
+        "apoderado_correo": apo_correo,
+    }
+    return jugador, []
+
+
+def _revisar_carga(df, categorias):
+    """Revisa el DataFrame y devuelve (n_listas, df_problemas).
+
+    df_problemas tiene columnas: Fila, Jugador, Campos con problema.
+    Las filas totalmente vacías no cuentan ni como listas ni como problema.
+    """
+    from datetime import datetime
+
+    cat_map = {c["nombre"].strip().lower(): c["id"] for c in categorias}
+    anio_actual = datetime.now().year
+
+    listas = 0
+    problemas = []
+    for index, row in df.iterrows():
+        if _fila_vacia(row):
+            continue
+        jugador, motivos = _validar_fila(row, cat_map, anio_actual)
+        if motivos:
+            problemas.append({
+                "Fila": int(index) + 1,  # posición en la lista (1 = primera)
+                "Jugador": _celda(row, "Nombre Completo") or "(sin nombre)",
+                "Campos con problema": "; ".join(motivos),
+            })
+        else:
+            listas += 1
+    return listas, pd.DataFrame(problemas)
+
+
+def _procesar_carga_masiva(df_subido, categorias) -> None:
+    """Guarda en la BD solo las filas válidas. No inventa ni completa campos."""
+    from datetime import datetime
+
+    from backend.database import guardar_jugador, obtener_jugadores
+
+    cat_map = {c["nombre"].strip().lower(): c["id"] for c in categorias}
+    anio_actual = datetime.now().year
+
+    exitosos = 0
+    omitidos = []
+
+    with st.spinner("Guardando jugadores en la base de datos..."):
+        for index, row in df_subido.iterrows():
+            if _fila_vacia(row):
+                continue
+            fila_excel = int(index) + 1
+            nombre_str = _celda(row, "Nombre Completo")
+            jugador, motivos = _validar_fila(row, cat_map, anio_actual)
+
+            if motivos:
+                omitidos.append({
+                    "Fila": fila_excel, "Jugador": nombre_str or "(sin nombre)",
+                    "Campos con problema": "; ".join(motivos),
+                })
+                continue
+
+            try:
+                if guardar_jugador(jugador):
+                    exitosos += 1
+                else:
+                    omitidos.append({
+                        "Fila": fila_excel, "Jugador": nombre_str,
+                        "Campos con problema": "no se pudo guardar (quizá el RUT ya existe)",
+                    })
+            except Exception as e:
+                logger = __import__("logging").getLogger(__name__)
+                logger.error(f"Error fila {fila_excel}: {e}")
+                omitidos.append({
+                    "Fila": fila_excel, "Jugador": nombre_str,
+                    "Campos con problema": "error inesperado al guardar",
+                })
+
+    if exitosos > 0:
+        obtener_jugadores.clear()
+        st.success(f"Se guardaron {exitosos} jugador(es) correctamente.",
+                   icon=":material/check_circle:")
+    if omitidos:
+        st.warning(f"{len(omitidos)} fila(s) no se guardaron:", icon=":material/warning:")
+        st.dataframe(pd.DataFrame(omitidos), width="stretch", hide_index=True)
+    if exitosos == 0 and not omitidos:
+        st.warning("No había filas con datos para guardar.", icon=":material/warning:")
+
+
+def _cargar_df(archivo):
+    """Lee el Excel subido y valida su estructura.
+
+    Devuelve (df, error, aviso). Si error != None el archivo no sirve y df es
+    None. Pensada para resistir lo que sea: hoja borrada, columnas eliminadas,
+    encabezados renombrados, archivo dañado, vacío, etc. Nunca lanza excepción.
+    """
+    # 1) Leer: preferir la hoja "Jugadores"; si no existe, la primera.
+    df = None
+    try:
+        hojas = pd.read_excel(archivo, sheet_name=None)  # dict de todas las hojas
+    except Exception as e:
+        logger = __import__("logging").getLogger(__name__)
+        logger.error(f"Error al leer excel: {e}")
+        return None, ("No se pudo leer el archivo. Sube un Excel (.xlsx) generado "
+                      "con la plantilla y que no esté dañado."), None
+
+    if isinstance(hojas, dict):
+        if not hojas:
+            return None, "El archivo no tiene ninguna hoja con datos.", None
+        # Elegir la hoja por su CONTENIDO (la que tenga las columnas de la
+        # plantilla), sin depender del nombre ni del orden de las hojas.
+        df = None
+        for datos in hojas.values():
+            cols = {str(c).strip() for c in datos.columns}
+            if all(col in cols for col in NOMBRES_COLUMNAS):
+                df = datos
+                break
+        if df is None:
+            # si ninguna calza, probar por nombre "jugadores"; si no, la primera
+            clave = next((k for k in hojas if str(k).strip().lower() == "jugadores"),
+                         None)
+            df = hojas[clave] if clave is not None else next(iter(hojas.values()))
+    else:
+        df = hojas
+
+    if df is None:
+        return None, "No se pudo leer el contenido del archivo.", None
+
+    # 2) Normalizar encabezados: texto, sin espacios, y columnas duplicadas fuera
+    df = df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+    df = df.loc[:, ~df.columns.duplicated()]
+
+    # 3) ¿Están todas las columnas que la plantilla necesita?
+    faltantes = [c for c in NOMBRES_COLUMNAS if c not in df.columns]
+    if faltantes:
+        return None, (
+            "Al archivo le faltan columnas o cambiaron de nombre: "
+            + ", ".join(f"«{c}»" for c in faltantes)
+            + ". Vuelve a descargar la plantilla y NO borres ni renombres los "
+              "encabezados de la fila 1 (hoja «Jugadores»)."), None
+
+    # 4) Dejar solo las columnas de la plantilla, en su orden
+    df = df[NOMBRES_COLUMNAS].copy()
+    for c in df.columns:
+        df[c] = df[c].map(_limpiar_valor)
+
+    # 5) Quitar filas totalmente vacías
+    df = df[~df.apply(_fila_vacia, axis=1)].reset_index(drop=True)
+
+    if len(df) == 0:
+        return None, None, ("El archivo no tiene filas con datos. Completa la "
+                            "plantilla (hoja «Jugadores») y vuelve a subirlo.")
+    if len(df) > MAX_FILAS:
+        return None, f"El archivo no puede tener más de {MAX_FILAS} registros.", None
+
+    return df, None, None
 
 
 def render_plantillas() -> None:
@@ -216,111 +472,75 @@ def render_plantillas() -> None:
             st.write("Sube un archivo Excel para agregar o registrar múltiples jugadores rápidamente.")
             
             st.markdown("##### 1. Descarga la plantilla")
-            
-            ruta_plantilla = Path(__file__).parent.parent / "assets" / "Plantilla_Oficial.xlsx"
-            
-            if ruta_plantilla.exists():
-                with open(ruta_plantilla, "rb") as f:
-                    template_data = f.read()
+            st.caption(
+                "La plantilla trae las categorías actuales como lista desplegable, "
+                "validaciones e instrucciones. Se genera actualizada cada vez que la descargas."
+            )
+
+            try:
+                template_data = generar_plantilla_jugadores(categorias)
                 st.download_button(
                     label=":material/download: Descargar Plantilla Oficial",
                     data=template_data,
-                    file_name="Plantilla_Oficial.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    file_name="Plantilla_Jugadores.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="secondary",
                 )
-            else:
-                df_template = pd.DataFrame(columns=[
-                    "Nombre Completo", "RUT (Ej: 12345678-9)", "Categoria", "Anio Nacimiento", 
-                    "Nombre Apoderado", "RUT Apoderado", "Telefono Apoderado", 
-                    "Telefono Emergencia", "Correo Apoderado"
-                ])
-                template_buffer = io.BytesIO()
-                with pd.ExcelWriter(template_buffer, engine='openpyxl') as writer:
-                    df_template.to_excel(writer, index=False, sheet_name="Plantilla")
-                
-                st.download_button(
-                    label=":material/download: Descargar Plantilla (Autogenerada)",
-                    data=template_buffer.getvalue(),
-                    file_name="Plantilla_Generada.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                )
-            
+            except Exception as e:
+                logger = __import__("logging").getLogger(__name__)
+                logger.error(f"Error al generar plantilla: {e}")
+                st.error("No se pudo generar la plantilla. Intenta recargar la página.",
+                         icon=":material/error:")
+
             st.markdown("##### 2. Sube el Excel completado")
             archivo_subido = st.file_uploader("Selecciona el archivo", type=["xlsx", "xls"])
-            
+
             if archivo_subido is not None:
-                try:
-                    df_subido = pd.read_excel(archivo_subido)
-                    
-                    if len(df_subido) > 500:
-                        st.error("El archivo no puede tener más de 500 registros.", icon=":material/error:")
-                    elif len(df_subido) > 0:
-                        st.write(f"Se encontraron **{len(df_subido)}** registros en el archivo. Previsualización:")
-                        st.dataframe(df_subido.head(), width="stretch")
-                        
-                        if st.button("Procesar y Guardar Jugadores", type="primary", width="stretch"):
-                            from backend.database import guardar_jugador
-                            from datetime import datetime
-                            cat_map = {c["nombre"].strip().lower(): c["id"] for c in categorias}
-                            
-                            exitosos = 0
-                            errores = 0
-                            
-                            with st.spinner("Guardando jugadores en la base de datos..."):
-                                for index, row in df_subido.iterrows():
-                                    try:
-                                        # Manejar NaN y limpiar datos
-                                        rut_str = str(row.get("RUT (Ej: 12345678-9)", "")).strip()
-                                        nombre_str = str(row.get("Nombre Completo", "")).strip()
-                                        
-                                        if rut_str.lower() == "nan" or not rut_str or nombre_str.lower() == "nan" or not nombre_str:
-                                            errores += 1
-                                            continue
-                                            
-                                        from backend.utils import validar_rut
-                                        if not validar_rut(rut_str):
-                                            errores += 1
-                                            continue
-                                        
-                                        # Resolver categoría del Excel al ID de la BD
-                                        cat_nombre = str(row.get("Categoria", "")).strip().lower()
-                                        cat_id = cat_map.get(cat_nombre)
-                                        
-                                        # Año de nacimiento
-                                        anio_raw = row.get("Anio Nacimiento", 2014)
-                                        try:
-                                            anio = int(anio_raw)
-                                        except (ValueError, TypeError):
-                                            anio = 2014
-                                            
-                                        jugador = {
-                                            "rut": rut_str,
-                                            "nombre": nombre_str,
-                                            "fecha_nacimiento": f"{anio}-01-01",
-                                            "categoria_id": cat_id,
-                                            "estado": "Activo",
-                                            "apoderado_nombre": str(row.get("Nombre Apoderado", "")).strip().replace("nan", ""),
-                                            "apoderado_rut": str(row.get("RUT Apoderado", "")).strip().replace("nan", ""),
-                                            "apoderado_telefono": str(row.get("Telefono Apoderado", "")).strip().replace("nan", ""),
-                                            "telefono_emergencia": str(row.get("Telefono Emergencia", "")).strip().replace("nan", ""),
-                                            "apoderado_correo": str(row.get("Correo Apoderado", "")).strip().replace("nan", "")
-                                        }
-                                        
-                                        if guardar_jugador(jugador):
-                                            exitosos += 1
-                                        else:
-                                            errores += 1
-                                    except Exception as e:
-                                        errores += 1
-                                        
-                            if exitosos > 0:
-                                st.success(f"Se guardaron {exitosos} jugadores correctamente.", icon=":material/check_circle:")
-                            if errores > 0:
-                                st.error(f"Hubo {errores} registros con errores (datos incompletos o jugador ya existe).", icon=":material/error:")
-                    else:
-                        st.warning("El archivo Excel está vacío. Llena los datos usando la plantilla.", icon=":material/warning:")
-                except Exception as e:
-                    logger = __import__("logging").getLogger(__name__); logger.error(f"Error al leer excel: {e}"); st.error("Error al leer el archivo Excel. Asegúrate de usar la plantilla correcta y que no esté corrupta.", icon=":material/error:")
+                df_base, error, aviso = _cargar_df(archivo_subido)
+
+                if error:
+                    st.error(error, icon=":material/error:")
+                elif aviso:
+                    st.warning(aviso, icon=":material/warning:")
+
+                if df_base is not None:
+                        st.markdown("##### 3. Revisa, corrige y guarda")
+                        st.caption(
+                            "Esta es la lista que se va a subir. Puedes editar "
+                            "cualquier celda aquí mismo. Todos los campos son obligatorios.")
+
+                        # Categoría como lista desplegable dentro de la tabla
+                        config_cols = {}
+                        if "Categoria" in df_base.columns:
+                            opciones = [c["nombre"] for c in categorias]
+                            extras = [v for v in df_base["Categoria"].unique()
+                                      if v and v not in opciones]
+                            config_cols["Categoria"] = st.column_config.SelectboxColumn(
+                                "Categoria", options=opciones + extras, width="medium")
+
+                        df_editado = st.data_editor(
+                            df_base, key="carga_editor", width="stretch",
+                            num_rows="dynamic", hide_index=True,
+                            column_config=config_cols)
+
+                        n_listas, df_problemas = _revisar_carga(df_editado, categorias)
+
+                        cA, cB = st.columns(2)
+                        cA.metric("Listas para guardar", n_listas)
+                        cB.metric("Con problemas", len(df_problemas))
+
+                        if not df_problemas.empty:
+                            st.warning(
+                                "Estas filas tienen problemas. Corrígelas en la tabla "
+                                "de arriba (indica el campo que falta o está mal):",
+                                icon=":material/warning:")
+                            st.dataframe(df_problemas, width="stretch", hide_index=True)
+
+                        puede = n_listas > 0
+                        if st.button(f"Guardar {n_listas} jugador(es)", type="primary",
+                                     width="stretch", disabled=not puede,
+                                     help=None if puede else "No hay filas válidas aún."):
+                            _procesar_carga_masiva(df_editado, categorias)
 
 if __name__ == '__main__':
     import streamlit as st
