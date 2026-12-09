@@ -8,6 +8,7 @@ Diseno corporativo: contenedores con borde, botones primary, iconos Material.
 """
 
 import io
+import logging
 import re
 import urllib.parse
 from datetime import date, datetime
@@ -29,6 +30,9 @@ from backend.cobros import (CONCEPTO_MATRICULA, CONCEPTO_MENSUALIDAD,
                             obtener_matriculas_anuladas, periodo_de,
                             reactivar_cargo_matricula,
                             registrar_entrega_uniforme)
+from backend.carga_masiva import (COL_FILA, clave_rut, clave_texto, entero,
+                                  fila_de, huella_archivo, leer_excel,
+                                  limpiar_celda, monto_clp, parsear_fecha)
 from backend.plantilla_excel import (
     CONCEPTOS_PAGO_VALIDOS,
     MAX_FILAS,
@@ -39,141 +43,81 @@ from backend.plantilla_excel import (
 
 
 def _norm_rut_lookup(rut: str) -> str:
-    return re.sub(r"[\.\-\s]+", "", str(rut or "")).upper()
-
-
-def _limpiar_celda_pago(val) -> str:
-    if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
-        return ""
-    if isinstance(val, (datetime, date, pd.Timestamp)):
-        return val.strftime("%d/%m/%Y")
-    if isinstance(val, float) and val.is_integer():
-        return str(int(val))
-    return str(val).strip()
-
-
-def _parsear_fecha_excel(val_str: str) -> date | None:
-    txt = str(val_str or "").strip().split(" ")[0].split("T")[0]
-    if not txt:
-        return None
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%Y/%m/%d", "%d/%m/%y"):
-        try:
-            dt = datetime.strptime(txt, fmt).date()
-            if date(2023, 1, 1) <= dt <= date(2035, 12, 31):
-                return dt
-        except ValueError:
-            continue
-    return None
+    return clave_rut(rut)
 
 
 def _cargar_df_pagos(archivo):
-    """Lee el Excel de carga masiva de pagos y valida su estructura."""
-    try:
-        hojas = pd.read_excel(archivo, sheet_name=None)
-    except Exception:
-        return None, "No se pudo leer el archivo. Sube un Excel (.xlsx) válido generado con la plantilla.", None
+    """Lee el Excel de pagos. Devuelve (df, error, aviso, info). Nunca lanza excepción."""
+    return leer_excel(
+        archivo, NOMBRES_COLUMNAS_PAGOS,
+        requeridas=["fecha_pago", "rut_jugador", "concepto", "monto", "metodo_pago"],
+        alias={"anio_correspondiente": ["año_correspondiente", "año"], "rut_jugador": ["rut"],
+               "mes_correspondiente": ["mes"], "fecha_pago": ["fecha"], "metodo_pago": ["método_pago"]},
+        nombre_hoja="Pagos", max_filas=MAX_FILAS,
+    )
 
-    if not hojas:
-        return None, "El archivo no tiene ninguna hoja con datos.", None
 
-    df = None
-    for datos in hojas.values():
-        cols = {str(c).strip() for c in datos.columns}
-        if all(col in cols for col in NOMBRES_COLUMNAS_PAGOS):
-            df = datos
-            break
-    if df is None:
-        clave = next((k for k in hojas if str(k).strip().lower() == "pagos"), None)
-        df = hojas[clave] if clave is not None else next(iter(hojas.values()))
-
-    df = df.copy()
-    df.columns = [str(c).strip() for c in df.columns]
-    df = df.loc[:, ~df.columns.duplicated()]
-
-    faltantes = [c for c in NOMBRES_COLUMNAS_PAGOS if c not in df.columns]
-    if faltantes:
-        return None, (
-            "Al archivo le faltan columnas de la plantilla de pagos: "
-            + ", ".join(f"«{c}»" for c in faltantes)
-            + ". Descarga la plantilla oficial y no cambies los encabezados de la fila 1."
-        ), None
-
-    df = df[NOMBRES_COLUMNAS_PAGOS].copy()
-    for c in df.columns:
-        df[c] = df[c].map(_limpiar_celda_pago)
-
-    df = df[~df.apply(lambda r: all(not str(r[c]).strip() for c in NOMBRES_COLUMNAS_PAGOS), axis=1)].reset_index(drop=True)
-    if len(df) == 0:
-        return None, None, "El archivo no tiene filas con datos. Completa la hoja «Pagos» y vuelve a subirlo."
-    if len(df) > MAX_FILAS:
-        return None, f"El archivo no puede tener más de {MAX_FILAS} registros.", None
-    return df, None, None
+def _clave_pago(jugador_id, concepto_id, mes, anio) -> tuple:
+    if concepto_id == CONCEPTO_MATRICULA:
+        return (jugador_id, concepto_id)
+    return (jugador_id, concepto_id, str(mes or "").lower(), int(anio or 0))
 
 
 def _validar_fila_pago(row, jugadores_por_rut: dict) -> tuple[dict | None, str]:
-    """Valida una fila del Excel de pagos. Retorna (pago_dict | None, 'OK' | motivo)."""
-    fecha_raw = str(row.get("fecha_pago", "")).strip()
-    rut_raw = str(row.get("rut_jugador", "")).strip()
-    concepto_raw = str(row.get("concepto", "")).strip()
-    mes_raw = str(row.get("mes_correspondiente", "")).strip()
-    anio_raw = str(row.get("anio_correspondiente", "")).strip()
-    monto_raw = str(row.get("monto", "")).strip()
-    metodo_raw = str(row.get("metodo_pago", "")).strip()
-
-    dt_pago = _parsear_fecha_excel(fecha_raw)
-    if not dt_pago:
-        return None, "fecha_pago: Ingresa una fecha válida (DD/MM/AAAA, entre 2023 y 2035)"
-
-    if not rut_raw:
-        return None, "rut_jugador: Campo obligatorio"
-    jug = jugadores_por_rut.get(_norm_rut_lookup(rut_raw))
-    if not jug:
-        return None, "rut_jugador: Jugador no encontrado en alumnos activos"
-
-    con_low = concepto_raw.lower().replace("í", "i")
-    if con_low == "mensualidad":
-        concepto_id = CONCEPTO_MENSUALIDAD
-    elif con_low == "matricula":
-        concepto_id = CONCEPTO_MATRICULA
-    else:
-        return None, "concepto: Debe ser Mensualidad o Matrícula"
-
-    mes_norm = None
-    anio_norm = None
-    if concepto_id == CONCEPTO_MENSUALIDAD:
-        mes_match = next((m for m in MESES if m.lower() == mes_raw.lower()), None)
-        if not mes_match:
-            return None, "mes_correspondiente: Selecciona un mes válido (Enero a Diciembre)"
-        try:
-            anio_int = int(float(anio_raw))
-            if not (2023 <= anio_int <= 2035):
-                raise ValueError
-        except (ValueError, TypeError):
-            return None, "anio_correspondiente: Ingresa un año válido (2023-2035)"
-        mes_norm = mes_match
-        anio_norm = anio_int
-
-    monto_limpio = re.sub(r"[^\d]", "", monto_raw.split(",")[0].split(".")[0] if re.match(r"^\d+\.\d+$", monto_raw) else monto_raw)
+    """Valida una fila del Excel de pagos. Retorna (pago_dict | None, 'OK' | motivo). Nunca lanza."""
     try:
-        monto_int = int(monto_limpio) if monto_limpio else 0
-    except ValueError:
-        monto_int = 0
-    if monto_int <= 0:
-        return None, "monto: Ingresa un monto numérico mayor a 0"
+        hoy = date.today()
+        dt_pago = parsear_fecha(row.get("fecha_pago", ""), maximo=min(date(2035, 12, 31), hoy))
+        if not dt_pago:
+            return None, "fecha_pago: Ingresa una fecha válida (DD/MM/AAAA, desde 2023 y no futura)"
 
-    met_match = next((m for m in METODOS_PAGO_VALIDOS if m.lower() == metodo_raw.lower()), None)
-    if not met_match:
-        return None, "metodo_pago: Debe ser Transferencia, Efectivo u Otro"
+        rut_raw = limpiar_celda(row.get("rut_jugador", ""))
+        if not rut_raw:
+            return None, "rut_jugador: Campo obligatorio"
+        jug = jugadores_por_rut.get(_norm_rut_lookup(rut_raw))
+        if not jug:
+            return None, "rut_jugador: Jugador no encontrado en alumnos activos"
 
-    return {
-        "jugador_id": jug["id"],
-        "concepto_id": concepto_id,
-        "mes_correspondiente": mes_norm,
-        "anio_correspondiente": anio_norm,
-        "monto": monto_int,
-        "metodo_pago": met_match,
-        "fecha_pago": dt_pago.strftime("%Y-%m-%d"),
-    }, "OK"
+        con_low = clave_texto(row.get("concepto", ""))
+        if con_low == "mensualidad":
+            concepto_id = CONCEPTO_MENSUALIDAD
+        elif con_low == "matricula":
+            concepto_id = CONCEPTO_MATRICULA
+        else:
+            return None, "concepto: Debe ser Mensualidad o Matrícula"
+
+        mes_norm = None
+        anio_norm = None
+        if concepto_id == CONCEPTO_MENSUALIDAD:
+            mes_txt = clave_texto(row.get("mes_correspondiente", ""))
+            mes_norm = next((m for m in MESES if clave_texto(m) == mes_txt), None)
+            if not mes_norm:
+                return None, "mes_correspondiente: Selecciona un mes válido (Enero a Diciembre)"
+            anio_norm = entero(row.get("anio_correspondiente", ""), 2023, 2035)
+            if anio_norm is None:
+                return None, "anio_correspondiente: Ingresa un año válido (2023-2035)"
+
+        monto = monto_clp(row.get("monto", ""))
+        if monto is None:
+            return None, "monto: Ingresa un monto entero en pesos mayor a 0 (ej: 29000)"
+
+        met_txt = clave_texto(row.get("metodo_pago", ""))
+        met_match = next((m for m in METODOS_PAGO_VALIDOS if clave_texto(m) == met_txt), None)
+        if not met_match:
+            return None, "metodo_pago: Debe ser Transferencia, Efectivo u Otro"
+
+        return {
+            "jugador_id": jug["id"],
+            "concepto_id": concepto_id,
+            "mes_correspondiente": mes_norm,
+            "anio_correspondiente": anio_norm,
+            "monto": monto,
+            "metodo_pago": met_match,
+            "fecha_pago": dt_pago.strftime("%Y-%m-%d"),
+        }, "OK"
+    except Exception as e:  # noqa: BLE001 - una fila rara nunca debe tumbar la pantalla
+        logging.getLogger(__name__).exception(f"Error validando fila de pago: {e}")
+        return None, "Dato no reconocido en la fila; revísala"
 
 
 def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dict]) -> None:
@@ -188,25 +132,42 @@ def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dic
             "**resultado_validacion** en vivo (OK en verde o error en rojo con fila resaltada)."
         )
         try:
-            plantilla_bytes = generar_plantilla_pagos(jugadores, lista_categorias, obtener_conceptos())
             st.download_button(
                 label=":material/download: Descargar Plantilla de Pagos",
-                data=plantilla_bytes,
+                data=generar_plantilla_pagos(jugadores, lista_categorias, obtener_conceptos()),
                 file_name="Plantilla_Pagos.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="secondary",
                 key="dl_plantilla_pagos",
             )
-        except Exception as e:
-            st.error(f"No se pudo generar la plantilla de pagos: {e}", icon=":material/error:")
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger(__name__).error(f"Error al generar plantilla de pagos: {e}")
+            st.error("No se pudo generar la plantilla de pagos. Intenta recargar la página.",
+                     icon=":material/error:")
+
+        res = st.session_state.pop("carga_pagos_resultado", None)
+        if res:
+            if res["guardados"]:
+                st.success(f"Se registraron {res['guardados']} pago(s) correctamente.",
+                           icon=":material/check_circle:")
+            if res["fallidos"]:
+                st.warning(f"{len(res['fallidos'])} pago(s) no se pudieron guardar:", icon=":material/warning:")
+                st.dataframe(pd.DataFrame(res["fallidos"]), width="stretch", hide_index=True)
 
         st.markdown("##### 2. Sube el Excel completado")
-        archivo = st.file_uploader("Selecciona el archivo de pagos", type=["xlsx", "xls"], key="up_pagos_excel")
-
+        archivo = st.file_uploader("Selecciona el archivo de pagos (.xlsx)", type=["xlsx"], key="up_pagos_excel")
         if archivo is None:
             return
 
-        df_base, error, aviso = _cargar_df_pagos(archivo)
+        huella = huella_archivo(archivo)
+        if huella and huella == st.session_state.get("carga_pagos_huella_guardada"):
+            st.info("Este archivo ya se guardó. Para cargar otro, quítalo y sube uno nuevo.",
+                    icon=":material/task_alt:")
+            return
+
+        df_base, error, aviso, info = _cargar_df_pagos(archivo)
+        for m in info:
+            st.info(m, icon=":material/info:")
         if error:
             st.error(error, icon=":material/error:")
             return
@@ -215,19 +176,27 @@ def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dic
             return
 
         st.markdown("##### 3. Revisa, corrige y guarda")
-        st.caption("Puedes corregir cualquier celda directamente aquí antes de guardar.")
+        st.caption("Puedes corregir cualquier celda directamente aquí antes de guardar. "
+                   "«Fila Excel» es la fila de tu archivo.")
 
         col_cfg = {
+            "_index": st.column_config.Column(COL_FILA, disabled=True, width="small"),
             "concepto": st.column_config.SelectboxColumn("concepto", options=CONCEPTOS_PAGO_VALIDOS, width="small"),
             "mes_correspondiente": st.column_config.SelectboxColumn("mes_correspondiente", options=[""] + MESES, width="small"),
             "metodo_pago": st.column_config.SelectboxColumn("metodo_pago", options=METODOS_PAGO_VALIDOS, width="small"),
         }
+        # Los selectbox solo aceptan valores de la lista: normalizar lo que venga escrito distinto
+        for col, opciones in (("concepto", CONCEPTOS_PAGO_VALIDOS), ("mes_correspondiente", MESES),
+                              ("metodo_pago", METODOS_PAGO_VALIDOS)):
+            mapa = {clave_texto(o): o for o in opciones}
+            df_base[col] = df_base[col].map(lambda v, m=mapa: m.get(clave_texto(v), v))
+
         df_editado = st.data_editor(
             df_base,
-            key="carga_pagos_editor",
+            key=f"carga_pagos_editor_{huella[:12]}",
             width="stretch",
             num_rows="dynamic",
-            hide_index=True,
+            hide_index=False,
             column_config=col_cfg,
         )
 
@@ -237,57 +206,82 @@ def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dic
             if j.get("estado", "Activo") != "Inactivo" and j.get("rut")
         }
 
-        validos: list[tuple[int, str, dict]] = []
+        # Pagos ya registrados (para detectar un archivo subido dos veces)
+        try:
+            ya_en_bd = {
+                _clave_pago(p.get("jugador_id"), int(p.get("concepto_id") or 1),
+                            p.get("mes_correspondiente"), p.get("anio_correspondiente") or 0)
+                for p in obtener_pagos()
+            }
+        except Exception:  # noqa: BLE001
+            ya_en_bd = set()
+
+        validos: list[tuple[str, str, dict]] = []
+        posibles_dup: list[tuple[str, str, dict]] = []
         problemas: list[dict] = []
-        for idx, row in df_editado.iterrows():
-            if all(not str(row.get(c, "")).strip() for c in NOMBRES_COLUMNAS_PAGOS):
+        vistos: dict[tuple, str] = {}
+        for pos, (idx, row) in enumerate(df_editado.iterrows(), start=1):
+            if all(not limpiar_celda(row.get(c, "")) for c in NOMBRES_COLUMNAS_PAGOS):
                 continue
-            fila_num = int(idx) + 1
-            rut_str = str(row.get("rut_jugador", "")).strip()
+            fila = fila_de(idx, pos)
+            rut_str = limpiar_celda(row.get("rut_jugador", ""))
             jug_ref = jugadores_por_rut.get(_norm_rut_lookup(rut_str))
             jug_nom = jug_ref["nombre"] if jug_ref else "(no encontrado)"
             pago_dict, res_val = _validar_fila_pago(row, jugadores_por_rut)
-            if pago_dict is not None:
-                validos.append((fila_num, jug_nom, pago_dict))
-            else:
-                problemas.append({
-                    "Fila": fila_num,
-                    "RUT": rut_str or "(vacío)",
-                    "Jugador": jug_nom,
-                    "resultado_validacion": res_val,
-                })
+            if pago_dict is None:
+                problemas.append({"Fila Excel": fila, "RUT": rut_str or "(vacío)",
+                                  "Jugador": jug_nom, "resultado_validacion": res_val})
+                continue
+            clave = _clave_pago(pago_dict["jugador_id"], pago_dict["concepto_id"],
+                                pago_dict["mes_correspondiente"], pago_dict["anio_correspondiente"])
+            if clave in vistos:
+                problemas.append({"Fila Excel": fila, "RUT": rut_str, "Jugador": jug_nom,
+                                  "resultado_validacion": f"Pago repetido: igual a la fila {vistos[clave]} del archivo"})
+                continue
+            vistos[clave] = fila
+            pago_dict["_fila"] = fila
+            (posibles_dup if clave in ya_en_bd else validos).append((fila, jug_nom, pago_dict))
 
-        cA, cB = st.columns(2)
+        cA, cB, cC = st.columns(3)
         cA.metric("Listos para guardar (OK)", len(validos))
-        cB.metric("Con problemas", len(problemas))
+        cB.metric("Ya registrados antes", len(posibles_dup))
+        cC.metric("Con problemas", len(problemas))
 
         if problemas:
-            st.warning(
-                "Estas filas tienen observaciones. Corrígelas en la tabla de arriba:",
-                icon=":material/warning:",
-            )
+            st.warning("Estas filas tienen observaciones y NO se guardarán. Corrígelas en la tabla de arriba:",
+                       icon=":material/warning:")
             st.dataframe(pd.DataFrame(problemas), width="stretch", hide_index=True)
 
+        incluir_dup = False
+        if posibles_dup:
+            st.info("Estos pagos ya tienen un pago registrado para el mismo jugador, concepto y periodo. "
+                    "Por defecto NO se guardan (evita duplicar si subes el mismo archivo dos veces).",
+                    icon=":material/content_copy:")
+            st.dataframe(pd.DataFrame([{"Fila Excel": f, "Jugador": n, "Monto": p["monto"],
+                                        "Periodo": p["mes_correspondiente"] or "Matrícula"}
+                                       for f, n, p in posibles_dup]), width="stretch", hide_index=True)
+            incluir_dup = st.checkbox("Guardarlos igual (son abonos o pagos parciales reales)",
+                                      key=f"incluir_dup_pagos_{huella[:12]}")
+
+        a_guardar = validos + (posibles_dup if incluir_dup else [])
         if st.button(
-            f"Guardar {len(validos)} pago(s)",
+            f"Guardar {len(a_guardar)} pago(s)",
             type="primary",
             width="stretch",
-            disabled=len(validos) == 0,
+            disabled=len(a_guardar) == 0,
             key="btn_guardar_pagos_masivo",
         ):
-            guardados = 0
-            fallidos = []
-            with st.spinner("Registrando pagos en la base de datos..."):
-                for fila_num, jug_nom, pago_dict in validos:
-                    if guardar_pago(pago_dict):
-                        guardados += 1
-                    else:
-                        fallidos.append({"Fila": fila_num, "Jugador": jug_nom, "Motivo": "Error al insertar en BD"})
-            if guardados > 0:
-                st.success(f"Se registraron {guardados} pago(s) correctamente.", icon=":material/check_circle:")
-            if fallidos:
-                st.warning(f"{len(fallidos)} pago(s) no se pudieron guardar:", icon=":material/warning:")
-                st.dataframe(pd.DataFrame(fallidos), width="stretch", hide_index=True)
+            st.session_state["carga_pagos_huella_guardada"] = huella  # anti doble clic
+            from backend.carga_lote import guardar_pagos_lote
+            with st.spinner(f"Registrando {len(a_guardar)} pago(s)..."):
+                guardados, fallidos = guardar_pagos_lote([p for _, _, p in a_guardar])
+            if guardados == 0:
+                st.session_state.pop("carga_pagos_huella_guardada", None)
+            st.session_state["carga_pagos_resultado"] = {
+                "guardados": guardados,
+                "fallidos": [{"Fila Excel": f, "Motivo": m} for f, m in fallidos],
+            }
+            st.rerun()
 
 
 def _ir_pag_pagos(state_key: str, nueva_pag: int) -> None:
