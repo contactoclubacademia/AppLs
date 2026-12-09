@@ -1129,3 +1129,112 @@ def generar_plantilla_pagos(jugadores: list[dict], categorias: list[dict], conce
     buffer = io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()
+
+
+# =============================================================================
+# 4. EXPORTACIÓN CORPORATIVA DE LISTADOS / REPORTES
+# =============================================================================
+
+def exportar_excel_corporativo(
+    hojas: dict[str, "pd.DataFrame"],
+    titulo: str = "Reporte",
+) -> bytes:
+    """Genera un .xlsx con estilo corporativo a partir de uno o más DataFrames.
+
+    Parameters
+    ----------
+    hojas : dict[str, DataFrame]
+        Nombre de hoja → DataFrame a exportar.
+    titulo : str
+        Texto que aparece en la barra de título de cada hoja.
+
+    Returns
+    -------
+    bytes
+        Contenido del archivo .xlsx listo para ``st.download_button``.
+    """
+    import pandas as pd
+
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    hdr_fill = PatternFill("solid", fgColor=_ROJO)
+    sub_fill = PatternFill("solid", fgColor=_NEGRO)
+    sub_font = Font(name="Calibri", size=10, bold=True, color=_BLANCO)
+    col_hdr_fill = PatternFill("solid", fgColor=_AZUL_HDR)
+    col_hdr_font = Font(name="Calibri", size=10, bold=True, color=_BLANCO)
+    fill_par = PatternFill("solid", fgColor=_GRIS_CLARO)
+    centro = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    izq_wrap = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    borde = _borde()
+    fecha_gen = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    for nombre_hoja, df in hojas.items():
+        ws = wb.create_sheet(nombre_hoja[:31])
+        n_cols = max(len(df.columns), 1)
+
+        # --- Fila 1: título corporativo ---
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=n_cols)
+        t = ws.cell(row=1, column=1, value="ACADEMIA DEPORTIVA LA SERENA")
+        t.fill = hdr_fill
+        t.font = Font(name="Calibri", size=14, bold=True, color=_BLANCO)
+        t.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[1].height = 32
+
+        # --- Fila 2: subtítulo + fecha ---
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=n_cols)
+        s = ws.cell(row=2, column=1, value=f"{titulo}  ·  Generado el {fecha_gen}")
+        s.fill = sub_fill
+        s.font = sub_font
+        s.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[2].height = 22
+
+        # --- Fila 3: vacía (separador) ---
+        ws.row_dimensions[3].height = 6
+
+        # --- Fila 4: encabezados de columnas ---
+        fila_hdr = 4
+        for col_i, col_name in enumerate(df.columns, start=1):
+            c = ws.cell(row=fila_hdr, column=col_i, value=col_name)
+            c.fill = col_hdr_fill
+            c.font = col_hdr_font
+            c.alignment = centro
+            c.border = borde
+        ws.row_dimensions[fila_hdr].height = 28
+
+        # --- Datos ---
+        for r_idx, (_, row) in enumerate(df.iterrows(), start=fila_hdr + 1):
+            for col_i, val in enumerate(row, start=1):
+                c = ws.cell(row=r_idx, column=col_i, value=val)
+                c.border = borde
+                c.alignment = izq_wrap
+                if (r_idx - fila_hdr) % 2 == 0:
+                    c.fill = fill_par
+
+        # --- Fila de totales: conteo ---
+        fila_total = fila_hdr + len(df) + 1
+        ws.cell(row=fila_total, column=1, value=f"Total: {len(df)} registros").font = Font(
+            name="Calibri", size=9, bold=True, color="666666", italic=True,
+        )
+
+        # --- Auto-ancho de columnas ---
+        for col_i, col_name in enumerate(df.columns, start=1):
+            max_len = len(str(col_name))
+            for r_idx in range(fila_hdr + 1, fila_hdr + min(len(df), 100) + 1):
+                val = ws.cell(row=r_idx, column=col_i).value
+                if val is not None:
+                    max_len = max(max_len, len(str(val)))
+            ws.column_dimensions[get_column_letter(col_i)].width = min(max_len + 4, 45)
+
+        # --- Filtro y congelar encabezados ---
+        ultima_letra = get_column_letter(n_cols)
+        ws.auto_filter.ref = f"A{fila_hdr}:{ultima_letra}{fila_hdr + len(df)}"
+        ws.freeze_panes = f"A{fila_hdr + 1}"
+        ws.sheet_view.showGridLines = False
+
+    if wb.sheetnames:
+        wb.active = 0
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
