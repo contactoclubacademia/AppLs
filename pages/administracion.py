@@ -13,6 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 from backend.database import (
     actualizar_usuario,
@@ -463,16 +464,50 @@ def render_administracion() -> None:
             st.subheader("Data Warehouse & BI")
         with col_bi_btn:
             st.link_button(
-                "Abrir pantalla completa",
+                "Abrir en Looker Studio",
                 url=looker_full,
                 icon=":material/open_in_new:",
                 width="stretch",
             )
 
-        st.success("El Dashboard se conecta directamente al Modelo Copo de Nieve (Snowflake) en tiempo real. No se requiere sincronización manual.", icon=":material/check_circle:")
+        st.info(
+            "Si el tablero no carga aquí, ábrelo directamente con el botón de arriba. "
+            "Para habilitar la inserción: en Looker Studio → Archivo → "
+            "Configuración de inserción del informe → Activar.",
+            icon=":material/info:",
+        )
 
         st.markdown("---")
-        st.iframe(looker_embed, width="stretch", height=800)
+        components.html(
+            f"""
+            <div id="looker-wrapper" style="position:relative;width:100%;height:800px;border-radius:12px;overflow:hidden;background:#f5f6f8;">
+                <iframe src="{looker_embed}"
+                        style="width:100%;height:100%;border:none;"
+                        sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
+                        loading="lazy"
+                        onload="
+                            document.getElementById('looker-fallback').style.display='none';
+                        "
+                        onerror="
+                            document.getElementById('looker-fallback').style.display='flex';
+                        ">
+                </iframe>
+                <div id="looker-fallback" style="
+                    display:none;position:absolute;inset:0;
+                    background:#f5f6f8;
+                    flex-direction:column;align-items:center;justify-content:center;
+                    font-family:Poppins,sans-serif;color:#374151;text-align:center;padding:40px;">
+                    <div style="font-size:48px;margin-bottom:16px;">📊</div>
+                    <div style="font-size:18px;font-weight:600;margin-bottom:8px;">Dashboard no disponible para inserción</div>
+                    <div style="font-size:14px;color:#6b7280;max-width:400px;">
+                        El propietario del informe tiene deshabilitada la visualización embebida.
+                        Usa el botón «Abrir en Looker Studio» para verlo directamente.
+                    </div>
+                </div>
+            </div>
+            """,
+            height=820,
+        )
 
     with tab2:
         st.subheader("Gestión de Cuentas")
