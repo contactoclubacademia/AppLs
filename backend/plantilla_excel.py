@@ -44,8 +44,8 @@ from backend.utils import MESES
 COLUMNAS = [
     ("Nombre Completo",       True,  28, "Juan Pérez González",
      "Nombre y apellidos del jugador, sin abreviar."),
-    ("RUT (Ej: 12345678-9)",  True,  22, "12345678-9",
-     "RUT del jugador con guion y dígito verificador, SIN puntos. Ej: 12345678-9"),
+    ("RUT Jugador",           True,  22, "12345678-5",
+     "RUT del jugador con dígito verificador. Ej: 12345678-5 (se aceptan puntos y guion)."),
     ("Categoria",             True,  20, "Sub-10",
      "Elige una categoría de la lista desplegable."),
     ("Anio Nacimiento",       True,  19, "2014",
@@ -53,7 +53,7 @@ COLUMNAS = [
     ("Nombre Apoderado",      True,  26, "María González Soto",
      "Nombre del apoderado o tutor responsable."),
     ("RUT Apoderado",         True,  20, "9876543-3",
-     "RUT del apoderado con guion y dígito verificador, sin puntos."),
+     "RUT del apoderado con dígito verificador. Ej: 9876543-3 (se aceptan puntos y guion)."),
     ("Telefono Apoderado",    True,  22, "+56912345678",
      "Teléfono de contacto del apoderado. Ej: +56912345678"),
     ("Telefono Emergencia",   True,  23, "+56987654321",
@@ -132,6 +132,20 @@ def _borde(color: str = _GRIS_BORDE) -> Border:
 def _norm_rut_clave(rut: str) -> str:
     """RUT normalizado sin puntos ni guion en mayúscula para cruces exactos en Excel."""
     return re.sub(r"[\.\-\s]+", "", str(rut or "")).upper()
+
+
+def _excel_rut_valido(ref: str) -> str:
+    """Expresión Excel (VERDADERO/FALSO) que valida un RUT chileno con su dígito verificador.
+
+    Acepta puntos, guion y espacios. Funciona en Excel y LibreOffice (ES/EN).
+    """
+    n = f'UPPER(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(TRIM({ref}),".",""),"-","")," ",""))'
+    cuerpo = f'LEFT({n},LEN({n})-1)'
+    suma = (f'SUMPRODUCT(--MID(RIGHT("00000000"&{cuerpo},8),{{1,2,3,4,5,6,7,8}},1),'
+            f'{{3,2,7,6,5,4,3,2}})')
+    dv_calc = f'IF(11-MOD({suma},11)=11,"0",IF(11-MOD({suma},11)=10,"K",TEXT(11-MOD({suma},11),"0")))'
+    return (f'IFERROR(AND(LEN({n})>=8,LEN({n})<=9,ISNUMBER(--{cuerpo}),'
+            f'RIGHT({n},1)={dv_calc}),FALSE)')
 
 
 _UNLOCKED = Protection(locked=False)
@@ -516,21 +530,21 @@ def generar_plantilla_jugadores(categorias=None, jugadores_existentes=None) -> b
             f'=IF(COUNTA(A{r}:I{r})=0,"",'
             f'IF(TRIM(A{r})="","Nombre Completo: Campo obligatorio",'
             f'IF(TRIM(B{r})="","RUT: Campo obligatorio",'
-            f'IF(OR(ISERROR(FIND("-",TRIM(B{r}))),LEN(TRIM(B{r}))<9,LEN(TRIM(B{r}))>10),'
-            f'"RUT: Usa formato 12345678-9 sin puntos",'
+            f'IF(NOT({_excel_rut_valido(f"B{r}")}),'
+            f'"RUT: RUT inválido, revisa el dígito verificador (ej: 12345678-5)",'
             f'IF(COUNTIF($B$2:$B${r_fin},B{r})>1,"RUT: RUT duplicado en esta planilla",'
             f'IF({check_ya_existe}'
             f'TRIM(C{r})="","Categoria: Campo obligatorio",'
             f'IF({check_cat},"Categoria: Elige una categoría válida de la lista",'
-            f'IF(OR(NOT(ISNUMBER(D{r})),IFERROR(D{r}*1,0)<1990,IFERROR(D{r}*1,9999)>{anio_actual}),'
+            f'IF(OR(NOT(ISNUMBER(D{r})),IFERROR(D{r}<>INT(D{r}),TRUE),IFERROR(D{r}*1,0)<1990,IFERROR(D{r}*1,9999)>{anio_actual}),'
             f'"Anio Nacimiento: Debe ser un año entre 1990 y {anio_actual}",'
             f'IF(TRIM(E{r})="","Nombre Apoderado: Campo obligatorio",'
-            f'IF(OR(TRIM(F{r})="",ISERROR(FIND("-",TRIM(F{r}))),LEN(TRIM(F{r}))<9,LEN(TRIM(F{r}))>10),'
-            f'"RUT Apoderado: Usa formato 12345678-9 sin puntos",'
+            f'IF(OR(TRIM(F{r})="",NOT({_excel_rut_valido(f"F{r}")})),'
+            f'"RUT Apoderado: RUT inválido, revisa el dígito verificador",'
             f'IF({rut_j_norm}={rut_a_norm},"RUT Apoderado: No puede ser igual al RUT del jugador",'
             f'IF(LEN(TRIM(G{r}))<8,"Telefono Apoderado: Ingresa un teléfono válido",'
             f'IF(LEN(TRIM(H{r}))<8,"Telefono Emergencia: Ingresa un teléfono válido",'
-            f'IF(OR(TRIM(I{r})="",ISERROR(FIND("@",I{r})),ISERROR(FIND(".",I{r}))),'
+            f'IF(OR(TRIM(I{r})="",ISERROR(FIND("@",I{r})),ISERROR(FIND(".",MID(I{r},FIND("@",I{r}&"@")+2,99))),NOT(ISERROR(FIND(" ",TRIM(I{r})))),LEN(I{r})-LEN(SUBSTITUTE(I{r},"@",""))<>1),'
             f'"Correo Apoderado: Ingresa un correo electrónico válido",'
             f'"OK"))))))))))))))'
         )
@@ -606,7 +620,7 @@ def generar_plantilla_jugadores(categorias=None, jugadores_existentes=None) -> b
         "",
         "Importante:",
         "•  Los encabezados, «resultado_validacion» y «Catalogos» están protegidos para evitar borrar fórmulas.",
-        "•  El RUT va con guion y dígito verificador, SIN puntos. Ej: 12345678-9.",
+        "•  El RUT se valida con su dígito verificador. Ej: 12345678-5 (puntos y guion son opcionales).",
         "",
     ]
     tabla_ref = [
@@ -736,8 +750,8 @@ def generar_plantilla_asistencia(jugadores: list[dict], categorias: list[dict]) 
         # H: resultado_validacion en vivo
         f_val = (
             f'=IF(COUNTA(A{r}:D{r})=0,"",'
-            f'IF(OR(A{r}="",NOT(ISNUMBER(A{r})),IFERROR(YEAR(A{r}),0)<2023,IFERROR(YEAR(A{r}),9999)>2035),'
-            f'"fecha_sesion: Ingresa una fecha válida (DD/MM/AAAA)",'
+            f'IF(OR(A{r}="",NOT(ISNUMBER(A{r})),IFERROR(YEAR(A{r}),0)<2023,IFERROR(A{r}>TODAY(),TRUE)),'
+            f'"fecha_sesion: Ingresa una fecha válida (DD/MM/AAAA, no futura)",'
             f'IF(TRIM(B{r})="","rut_jugador: Campo obligatorio",'
             f'IF(G{r}="","rut_jugador: Jugador no encontrado en alumnos activos",'
             f'IF(TRIM(C{r})="","categoria: Campo obligatorio",'
@@ -953,8 +967,8 @@ def generar_plantilla_pagos(jugadores: list[dict], categorias: list[dict], conce
         # J: resultado_validacion en vivo
         f_val = (
             f'=IF(COUNTA(A{r}:G{r})=0,"",'
-            f'IF(OR(A{r}="",NOT(ISNUMBER(A{r})),IFERROR(YEAR(A{r}),0)<2023,IFERROR(YEAR(A{r}),9999)>2035),'
-            f'"fecha_pago: Ingresa una fecha válida (DD/MM/AAAA)",'
+            f'IF(OR(A{r}="",NOT(ISNUMBER(A{r})),IFERROR(YEAR(A{r}),0)<2023,IFERROR(A{r}>TODAY(),TRUE)),'
+            f'"fecha_pago: Ingresa una fecha válida (DD/MM/AAAA, no futura)",'
             f'IF(TRIM(B{r})="","rut_jugador: Campo obligatorio",'
             f'IF(H{r}="","rut_jugador: Jugador no encontrado en alumnos activos",'
             f'IF(ISERROR(MATCH(TRIM(C{r}),Catalogos!$L$2:$L$3,0)),'
@@ -963,11 +977,13 @@ def generar_plantilla_pagos(jugadores: list[dict], categorias: list[dict], conce
             f'"mes_correspondiente: Selecciona un mes válido para Mensualidad",'
             f'IF(AND(TRIM(C{r})="Mensualidad",OR(NOT(ISNUMBER(E{r})),IFERROR(E{r}*1,0)<2023,IFERROR(E{r}*1,9999)>2035)),'
             f'"anio_correspondiente: Ingresa un año válido (2023-2035)",'
-            f'IF(OR(NOT(ISNUMBER(F{r})),IFERROR(F{r}*1,0)<=0),'
-            f'"monto: Ingresa un monto numérico mayor a 0",'
+            f'IF(OR(NOT(ISNUMBER(F{r})),IFERROR(F{r}*1,0)<=0,IFERROR(F{r}<>INT(F{r}),TRUE)),'
+            f'"monto: Ingresa un monto entero en pesos mayor a 0",'
             f'IF(ISERROR(MATCH(TRIM(G{r}),Catalogos!$N$2:$N$4,0)),'
             f'"metodo_pago: Debe ser Transferencia, Efectivo u Otro",'
-            f'"OK")))))))))'
+            f'IF(COUNTIFS($B$2:$B${r_fin},B{r},$C$2:$C${r_fin},C{r},$D$2:$D${r_fin},D{r}&"",$E$2:$E${r_fin},E{r}&"")>1,'
+            f'"Pago repetido en esta planilla (mismo jugador, concepto y periodo)",'
+            f'"OK"))))))))))'
         )
         cv = ws.cell(row=r, column=col_val, value=f_val)
         cv.fill = fill_crema
