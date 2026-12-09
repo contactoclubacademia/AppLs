@@ -40,6 +40,14 @@ import streamlit.components.v1 as components
 from html import escape as html_escape
 
 from backend.database import autenticar_usuario
+from backend.sesion import (
+    COOKIE_PAGINA,
+    SESION_TTL_SEG,
+    construir_ops_guardar_sesion,
+    construir_ops_limpiar_sesion,
+    restaurar_sesion_desde_cookie,
+)
+from ui.componentes.sesion_cookie import aplicar_ops_cookies
 from ui.estilos import inject_css
 
 
@@ -232,6 +240,12 @@ def render_sidebar() -> str:
             st.session_state.pop("refresh_token", None)
             st.session_state.pop("supabase_client", None)
             st.session_state.pop("_supabase_session_set", None)
+            st.session_state.pop("current_page", None)
+            st.session_state.pop("main_nav_radio", None)
+            st.session_state.pop("_last_cookie_page", None)
+            st.session_state.pop("_sync_session_cookie", None)
+            st.session_state["_clear_session_cookie"] = True
+            st.session_state["_sesion_cerrada_manualmente"] = True
             try:
                 from backend.database import get_supabase
                 get_supabase().auth.sign_out()
@@ -254,22 +268,49 @@ def main() -> None:
     _init_session_state()
     _inject_global_css()
 
+    query_params = st.query_params
+    # Si la URL trae ?token=..., mostrar siempre la pantalla de invitación del apoderado
+    # (incluso si este navegador tenía otra sesión abierta o cookie persistente).
+    if "token" in query_params:
+        st.markdown(
+            """
+            <style>
+                [data-testid="stSidebar"] { display: none !important; }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+        from pages.registro_apoderado import render_registro_apoderado
+        render_registro_apoderado(str(query_params["token"]))
+        return
+
+    # Si la URL trae ?inscripcion=..., mostrar el cuestionario público de pre-inscripción
+    if "inscripcion" in query_params:
+        st.markdown(
+            """
+            <style>
+                [data-testid="stSidebar"] { display: none !important; }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+        from pages.inscripcion_publica import render_inscripcion_publica
+        render_inscripcion_publica()
+        return
+
     if not st.session_state.authenticated:
-        # Check if there is a token for Apoderado registration
-        query_params = st.query_params
-        if "token" in query_params:
-            st.markdown(
-                """
-                <style>
-                    [data-testid="stSidebar"] { display: none !important; }
-                </style>
-                """,
-                unsafe_allow_html=True,
-            )
-            from pages.registro_apoderado import render_registro_apoderado
-            render_registro_apoderado(query_params["token"])
-            return
-            
+        # Restaurar sesión persistente desde cookie cifrada al refrescar (F5)
+        if (
+            "rec_code" not in query_params
+            and not st.session_state.get("_sesion_cerrada_manualmente", False)
+            and not st.session_state.get("_clear_session_cookie", False)
+        ):
+            _, limpiar_cookie = restaurar_sesion_desde_cookie()
+            if limpiar_cookie:
+                st.session_state["_clear_session_cookie"] = True
+                st.session_state["_sesion_cerrada_manualmente"] = True
+
+    if not st.session_state.authenticated:
         # Ocultar sidebar en la pantalla de login
         st.markdown(
             """
@@ -282,12 +323,37 @@ def main() -> None:
         )
         from pages.login import render_login
         render_login()
+        if st.session_state.pop("_clear_session_cookie", False):
+            nonce = st.session_state.get("_cookie_nonce", 0) + 1
+            st.session_state["_cookie_nonce"] = nonce
+            aplicar_ops_cookies(construir_ops_limpiar_sesion(), nonce=nonce)
         return
 
     # Renderizar topbar con info de usuario
     _render_topbar()
 
     seleccion = render_sidebar()
+
+    # Sincronizar cookie cifrada de sesión y página activa en el navegador
+    ops_cookie: list[dict] = []
+    if st.session_state.pop("_sync_session_cookie", False):
+        ops_cookie = construir_ops_guardar_sesion(pagina=seleccion)
+        if seleccion:
+            st.session_state["_last_cookie_page"] = seleccion
+    elif seleccion and seleccion != st.session_state.get("_last_cookie_page"):
+        ops_cookie = [{
+            "action": "set",
+            "name": COOKIE_PAGINA,
+            "value": seleccion,
+            "max_age": SESION_TTL_SEG,
+        }]
+        st.session_state["_last_cookie_page"] = seleccion
+
+    if ops_cookie:
+        with st.sidebar:
+            nonce = st.session_state.get("_cookie_nonce", 0) + 1
+            st.session_state["_cookie_nonce"] = nonce
+            aplicar_ops_cookies(ops_cookie, nonce=nonce)
 
     # Routing a modulos
     _route(seleccion)
