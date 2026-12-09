@@ -347,7 +347,7 @@ def eliminar_horario_categoria(id: str) -> bool:
 # =============================================================================
 
 @user_cached(ttl=30)
-def obtener_asistencia(fecha: date, categoria_id: str) -> list:
+def obtener_asistencia(fecha: date | str, categoria_id: str) -> list:
     try:
         fk_tiempo = _fecha_to_fk_tiempo(fecha)
         res = get_supabase().table("fact_asistencia").select("*").eq("fk_tiempo", fk_tiempo).eq("categoria_id", categoria_id).execute()
@@ -367,7 +367,7 @@ def asistencia_soporta_extendido() -> bool:
         return False
 
 
-def guardar_asistencia(fecha: date, categoria_id: str, registros: list) -> bool:
+def guardar_asistencia(fecha: date | str, categoria_id: str, registros: list) -> bool:
     if not registros:
         return True
     try:
@@ -472,7 +472,7 @@ def asistencia_profesores_habilitada() -> bool:
 
 
 @user_cached(ttl=30)
-def obtener_asistencia_profesores(fecha: date) -> list:
+def obtener_asistencia_profesores(fecha: date | str) -> list:
     """Retorna la asistencia de profesores registrada para una fecha dada."""
     try:
         fk_tiempo = _fecha_to_fk_tiempo(fecha)
@@ -490,7 +490,7 @@ def obtener_asistencia_profesores(fecha: date) -> list:
         return []
 
 
-def guardar_asistencia_profesores(fecha: date, registros: list) -> bool:
+def guardar_asistencia_profesores(fecha: date | str, registros: list) -> bool:
     """Guarda o actualiza (upsert) la asistencia diaria de profesores (solo Administrador)."""
     if not registros:
         return True
@@ -537,7 +537,7 @@ def guardar_asistencia_profesores(fecha: date, registros: list) -> bool:
         return False
 
 
-def registrar_asistencia_profesor_individual(fecha: date, profesor_id: str, estado: str = "Presente") -> bool:
+def registrar_asistencia_profesor_individual(fecha: date | str, profesor_id: str, estado: str = "Presente") -> bool:
     """Registra o actualiza únicamente la asistencia de un profesor (usado al escanear QR)."""
     if st.session_state.user.get("rol") != "Administrador":
         st.error("Solo un Administrador puede registrar la asistencia de profesores.", icon=":material/error:")
@@ -1048,162 +1048,353 @@ def restablecer_contrasena_admin(apoderado_id: str, nueva_clave: str) -> bool:
 # PORTAL DEL APODERADO — CAPA DE DATOS
 # =============================================================================
 
-import uuid as _uuid
+import re as _re
+import secrets as _secrets
 import urllib.parse as _urllib_parse
-from datetime import timedelta
+from datetime import timedelta, timezone
+
+
+def _parse_utc(iso_str: Optional[str]) -> Optional[datetime]:
+    """Convierte un timestamp ISO de Supabase a datetime UTC con timezone."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _apoderado_tiene_cuenta(admin_client: Client, apoderado_id: str, usuario_id_col: Optional[str] = None) -> bool:
+    """Verifica si el apoderado ya tiene cuenta en dim_apoderado.usuario_id o dim_usuario."""
+    if usuario_id_col:
+        return True
+    try:
+        res_u = (
+            admin_client.table("dim_usuario")
+            .select("id")
+            .eq("apoderado_id", apoderado_id)
+            .limit(1)
+            .execute()
+        )
+        return bool(res_u.data)
+    except Exception:
+        return False
+
+
+def construir_link_invitacion(token: str, app_url: str) -> str:
+    """Construye la URL limpia de registro del apoderado (?token=...)."""
+    base = (app_url or "").strip().rstrip("/")
+    qs = _urllib_parse.urlencode({"token": token})
+    return f"{base}/?{qs}"
 
 
 def generar_token_registro(apoderado_id: str) -> Optional[str]:
-    """Genera un token UUID único para el apoderado y lo guarda en dim_apoderado.
-    El token expira en 7 días. Retorna el token o None si falla."""
+    """Genera un token criptográfico URL-safe (256 bits) válido por 7 días UTC.
+    Retorna el token si se guardó en dim_apoderado, o None si ya tiene cuenta o falla."""
     try:
-        token = str(_uuid.uuid4())
-        expira = datetime.utcnow() + timedelta(days=7)
-        get_supabase().table("dim_apoderado").update({
+        admin = _get_admin_client()
+        res_apo = (
+            admin.table("dim_apoderado")
+            .select("id, usuario_id")
+            .eq("id", apoderado_id)
+            .limit(1)
+            .execute()
+        )
+        if not res_apo.data:
+            return None
+        if _apoderado_tiene_cuenta(admin, apoderado_id, res_apo.data[0].get("usuario_id")):
+            logger.warning(f"Se intentó generar token para apoderado ya activo: {apoderado_id}")
+            return None
+
+        token = _secrets.token_urlsafe(32)
+        expira = datetime.now(timezone.utc) + timedelta(days=7)
+        res_upd = get_supabase().table("dim_apoderado").update({
             "token_registro": token,
-            "token_expira": expira.isoformat()
+            "token_expira": expira.isoformat(),
         }).eq("id", apoderado_id).execute()
+        if not res_upd.data:
+            return None
+        obtener_apoderados_con_estado.clear()
         return token
     except Exception as e:
         logger.error(f"Error al generar token de registro: {e}")
         return None
 
 
+def _formatear_plantilla_wsp_segura(
+    plantilla: str,
+    nombre_apoderado: str,
+    nombre_jugador: str,
+    link_registro: str,
+) -> str:
+    """Reemplaza solo las variables conocidas sin fallar si hay llaves '{' sueltas."""
+    reemplazos = {
+        "{nombre_apoderado}": nombre_apoderado,
+        "{nombre_jugador}": nombre_jugador,
+        "{link_registro}": link_registro,
+    }
+    resultado = plantilla
+    for marcador, valor in reemplazos.items():
+        resultado = resultado.replace(marcador, valor)
+    return resultado
+
+
 def construir_link_wsp(telefono: str, token: str, nombre_apoderado: str,
-                       nombre_jugador: str, app_url: str, plantilla_msj: str = None) -> str:
-    """Construye un enlace wa.me con mensaje pre-escrito en español (Chile).
-
-    Args:
-        telefono: Número del apoderado. Se normaliza a formato internacional (56XXXXXXXXX).
-        token: Token único de registro.
-        nombre_apoderado: Nombre del apoderado para personalizar el mensaje.
-        nombre_jugador: Nombre del hijo/jugador.
-        app_url: URL base de la app (ej: https://tuapp.streamlit.app).
-        plantilla_msj: Plantilla opcional. Si no se pasa, se usa una por defecto.
-
-    Returns:
-        URL wa.me lista para abrir en navegador.
-    """
-    # Normalizar teléfono: quitar +, espacios, guiones; agregar 56 si falta
-    tel = telefono.strip().replace(" ", "").replace("-", "").replace("+", "")
+                       nombre_jugador: str, app_url: str, plantilla_msj: Optional[str] = None) -> str:
+    """Construye un enlace wa.me con mensaje pre-escrito en español (Chile)."""
+    # Normalizar teléfono dejando solo dígitos y prefijo internacional de Chile (56)
+    tel = _re.sub(r"\D", "", str(telefono or ""))
     if tel.startswith("56") and len(tel) >= 11:
-        pass  # Ya tiene código de país
+        pass
     elif tel.startswith("9") and len(tel) == 9:
         tel = "56" + tel
-    elif tel.startswith("0"):
-        tel = "56" + tel[1:]
-    else:
-        tel = "56" + tel  # Asumir Chile
+    elif tel.startswith("0") and len(tel) >= 9:
+        tel = "56" + tel.lstrip("0")
+    elif tel:
+        tel = "56" + tel
 
-    link_registro = f"{app_url.rstrip('/')}/?token={token}"
-    
-    if plantilla_msj:
-        mensaje = plantilla_msj.format(
+    link_registro = construir_link_invitacion(token, app_url)
+
+    if plantilla_msj and plantilla_msj.strip():
+        mensaje = _formatear_plantilla_wsp_segura(
+            plantilla_msj,
             nombre_apoderado=nombre_apoderado,
             nombre_jugador=nombre_jugador,
-            link_registro=link_registro
+            link_registro=link_registro,
         )
     else:
         mensaje = (
-        f"Hola {nombre_apoderado} 👋, te invitamos al *Portal Academia La Serena*.\n\n"
-        f"Desde aquí podrás ver los pagos y asistencia de *{nombre_jugador}*.\n\n"
-        f"🔗 Accede aquí:\n{link_registro}\n\n"
-        f"⏰ Este link vence en *7 días*.\n"
-        f"_Si tienes problemas, contacta al administrador._"
-    )
+            f"Hola {nombre_apoderado} 👋, te invitamos al *Portal Academia La Serena*.\n\n"
+            f"Desde aquí podrás ver los pagos y asistencia de *{nombre_jugador}*.\n\n"
+            f"🔗 Accede aquí:\n{link_registro}\n\n"
+            f"⏰ Este link vence en *7 días*.\n"
+            f"_Si tienes problemas, contacta al administrador._"
+        )
     encoded = _urllib_parse.quote(mensaje)
     return f"https://wa.me/{tel}?text={encoded}"
 
 
-def validar_token_apoderado(token: str) -> Optional[dict]:
-    """Verifica que el token sea válido y no haya expirado.
-    Retorna el dict del apoderado o None."""
-    try:
-        # Debemos usar el admin client porque el usuario aún no está autenticado,
-        # y las políticas RLS bloquean la lectura anónima de dim_apoderado.
-        res = _get_admin_client().table("dim_apoderado").select("*").eq("token_registro", token).execute()
-        if not res.data:
-            return None
-        apoderado = res.data[0]
-        # Verificar expiración
-        if apoderado.get("token_expira"):
-            expira_str = apoderado["token_expira"].replace("Z", "+00:00")
-            expira = datetime.fromisoformat(expira_str)
-            # Si el datetime es naive (no tiene timezone info), asumimos que es UTC
-            if expira.tzinfo is None:
-                from datetime import timezone
-                expira = expira.replace(tzinfo=timezone.utc)
-            
-            from datetime import timezone
-            if datetime.now(timezone.utc) > expira:
-                return None  # Token expirado
-        # Verificar que no tenga ya una cuenta creada
-        if apoderado.get("usuario_id"):
-            return None  # Ya tiene cuenta
-        return apoderado
-    except Exception as e:
-        logger.error(f"Error al validar token: {e}")
-        return None
+def validar_token_apoderado_detallado(token: str) -> dict:
+    """Valida el token de invitación y retorna estado detallado + apoderado + jugadores activos.
 
-
-def crear_cuenta_apoderado(apoderado_id: str, email: str, password: str, nombre: str) -> bool:
-    """Crea una cuenta Supabase Auth para el apoderado y la vincula en dim_usuario.
-
-    Usa la Service Role Key (admin) para crear el usuario.
-    Retorna True si se creó correctamente.
+    Retorna:
+        {
+            "estado": "valido" | "invalido" | "expirado" | "ya_registrado",
+            "apoderado": dict | None,
+            "jugadores": list[str],
+        }
     """
+    token_limpio = (token or "").strip()
+    if not token_limpio or len(token_limpio) > 128:
+        return {"estado": "invalido", "apoderado": None, "jugadores": []}
+
     try:
-        admin_client = _get_admin_client()
+        admin = _get_admin_client()
+        res = (
+            admin.table("dim_apoderado")
+            .select("*")
+            .eq("token_registro", token_limpio)
+            .limit(1)
+            .execute()
+        )
+        if not res.data:
+            return {"estado": "invalido", "apoderado": None, "jugadores": []}
+
+        apoderado = res.data[0]
+        if _apoderado_tiene_cuenta(admin, apoderado["id"], apoderado.get("usuario_id")):
+            return {"estado": "ya_registrado", "apoderado": apoderado, "jugadores": []}
+
+        expira = _parse_utc(apoderado.get("token_expira"))
+        if expira and datetime.now(timezone.utc) > expira:
+            return {"estado": "expirado", "apoderado": apoderado, "jugadores": []}
+
+        res_jug = (
+            admin.table("dim_jugador")
+            .select("nombre")
+            .eq("apoderado_id", apoderado["id"])
+            .eq("estado", "Activo")
+            .order("nombre")
+            .execute()
+        )
+        jugadores = [j["nombre"] for j in (res_jug.data or []) if j.get("nombre")]
+        return {"estado": "valido", "apoderado": apoderado, "jugadores": jugadores}
+    except Exception as e:
+        logger.error(f"Error al validar token de apoderado: {e}")
+        return {"estado": "invalido", "apoderado": None, "jugadores": []}
+
+
+def validar_token_apoderado(token: str) -> Optional[dict]:
+    """Verifica que el token sea válido y no haya expirado. Retorna el dict del apoderado o None."""
+    res = validar_token_apoderado_detallado(token)
+    return res["apoderado"] if res["estado"] == "valido" else None
+
+
+def crear_cuenta_apoderado(
+    apoderado_id: str,
+    email: str,
+    password: str,
+    nombre: str,
+    token: Optional[str] = None,
+) -> dict:
+    """Crea la cuenta de apoderado en Supabase Auth y la vincula atómicamente con rollback.
+
+    Usa admin_client porque el apoderado aún no está autenticado y RLS bloquea
+    las actualizaciones anónimas en dim_usuario y dim_apoderado.
+    Retorna {"ok": bool, "motivo": str, "mensaje": str}.
+    """
+    email_norm = (email or "").strip().lower()
+    if not email_norm or not password:
+        return {"ok": False, "motivo": "datos_incompletos", "mensaje": "Completa correo y contraseña."}
+
+    admin_client = _get_admin_client()
+
+    # 1. Revalidar token y verificar que el apoderado aún no tenga cuenta (evita doble envío)
+    try:
+        q = admin_client.table("dim_apoderado").select("id, usuario_id, token_registro, token_expira").eq("id", apoderado_id)
+        if token is not None:
+            q = q.eq("token_registro", token.strip())
+        res_chk = q.limit(1).execute()
+        if not res_chk.data:
+            return {
+                "ok": False,
+                "motivo": "token_invalido",
+                "mensaje": "Este enlace ya fue utilizado o no es válido.",
+            }
+        apo_row = res_chk.data[0]
+        if _apoderado_tiene_cuenta(admin_client, apoderado_id, apo_row.get("usuario_id")):
+            return {
+                "ok": False,
+                "motivo": "ya_registrado",
+                "mensaje": "Este apoderado ya tiene una cuenta activa. Inicia sesión directamente.",
+            }
+        expira = _parse_utc(apo_row.get("token_expira"))
+        if expira and datetime.now(timezone.utc) > expira:
+            return {
+                "ok": False,
+                "motivo": "expirado",
+                "mensaje": "El enlace de invitación expiró. Solicita uno nuevo al administrador.",
+            }
+    except Exception as e:
+        logger.error(f"Error revalidando apoderado antes de crear cuenta: {e}")
+        return {
+            "ok": False,
+            "motivo": "error_interno",
+            "mensaje": "No se pudo validar tu invitación en este momento. Intenta nuevamente.",
+        }
+
+    # 2. Crear usuario en Supabase Auth
+    user_id: Optional[str] = None
+    try:
         new_user = admin_client.auth.admin.create_user({
-            "email": email,
+            "email": email_norm,
             "password": password,
             "email_confirm": True,
-            "user_metadata": {"nombre": nombre, "rol": "Apoderado"}
+            "user_metadata": {"nombre": nombre, "rol": "Apoderado"},
         })
+        if not new_user or not new_user.user:
+            return {
+                "ok": False,
+                "motivo": "error_auth",
+                "mensaje": "No se pudo crear el usuario. Intenta nuevamente.",
+            }
+        user_id = str(new_user.user.id)
+    except Exception as e:
+        err_txt = str(e).lower()
+        logger.warning(f"Error creando usuario Auth para apoderado {apoderado_id}: {e}")
+        if "already" in err_txt or "exists" in err_txt or "duplicate" in err_txt or "registered" in err_txt:
+            return {
+                "ok": False,
+                "motivo": "correo_duplicado",
+                "mensaje": (
+                    "Este correo electrónico ya está registrado en el sistema. "
+                    "Si ya tienes cuenta u olvidaste tu clave, usa 'Recuperar contraseña' en el inicio de sesión."
+                ),
+            }
+        return {
+            "ok": False,
+            "motivo": "error_auth",
+            "mensaje": "No se pudo crear la cuenta. Verifica tu correo e intenta nuevamente.",
+        }
 
-        if not new_user.user:
-            return False
-
-        user_id = new_user.user.id
-        # Actualizar dim_usuario: el trigger ya crea la fila, solo actualizamos
-        get_supabase().table("dim_usuario").update({
+    # 3. Vincular dim_usuario y dim_apoderado con admin_client (con rollback si algo falla)
+    try:
+        res_usr = admin_client.table("dim_usuario").update({
             "rol": "Apoderado",
             "nombre": nombre,
-            "apoderado_id": apoderado_id
+            "apoderado_id": apoderado_id,
+            "permisos": ["Portal Apoderado"],
         }).eq("id", user_id).execute()
 
-        # Marcar el apoderado como vinculado y limpiar el token
-        get_supabase().table("dim_apoderado").update({
+        if not res_usr.data:
+            # Respaldo por si el trigger on_auth_user_created no insertó la fila
+            res_usr = admin_client.table("dim_usuario").upsert({
+                "id": user_id,
+                "rol": "Apoderado",
+                "nombre": nombre,
+                "apoderado_id": apoderado_id,
+                "permisos": ["Portal Apoderado"],
+            }).execute()
+            if not res_usr.data:
+                raise RuntimeError("No se pudo registrar el perfil en dim_usuario.")
+
+        res_apo = admin_client.table("dim_apoderado").update({
             "usuario_id": user_id,
+            "correo": email_norm,
             "token_registro": None,
-            "token_expira": None
+            "token_expira": None,
         }).eq("id", apoderado_id).execute()
 
-        return True
+        if not res_apo.data:
+            raise RuntimeError("No se pudo vincular el apoderado en dim_apoderado.")
+
+        obtener_apoderados_con_estado.clear()
+        obtener_usuarios.clear()
+        return {
+            "ok": True,
+            "motivo": "creada",
+            "mensaje": "¡Cuenta creada exitosamente! Ya puedes iniciar sesión con tu correo y contraseña.",
+        }
     except Exception as e:
-        logger.error(f"Error al crear cuenta de apoderado: {e}")
-        return False
+        logger.error(f"Error vinculando cuenta de apoderado {apoderado_id}, ejecutando rollback: {e}")
+        try:
+            admin_client.auth.admin.delete_user(user_id)
+        except Exception as e_rb:
+            logger.error(f"Error en rollback delete_user({user_id}): {e_rb}")
+        return {
+            "ok": False,
+            "motivo": "error_vinculacion",
+            "mensaje": "Ocurrió un problema al activar tu cuenta. Por favor intenta nuevamente.",
+        }
 
 
 @user_cached(ttl=60)
 def obtener_apoderados_con_estado() -> list:
-    """Retorna todos los apoderados con su estado de cuenta: activa / pendiente / sin cuenta."""
+    """Retorna todos los apoderados con su estado de cuenta y jugadores activos."""
     try:
         res = get_supabase().table("dim_apoderado").select(
-            "id, nombre, telefono, correo, rut, token_registro, token_expira, usuario_id, dim_usuario(id)"
+            "id, nombre, telefono, correo, rut, token_registro, token_expira, usuario_id, "
+            "dim_usuario(id), dim_jugador(nombre, estado)"
         ).order("nombre").execute()
         apoderados = res.data or []
-        from datetime import timezone
         ahora = datetime.now(timezone.utc)
         for a in apoderados:
-            tiene_usuario = a.get("usuario_id") or (a.get("dim_usuario") and len(a["dim_usuario"]) > 0)
+            tiene_usuario = bool(a.get("usuario_id")) or bool(a.get("dim_usuario"))
             if tiene_usuario:
                 a["estado_cuenta"] = "activa"
             elif a.get("token_registro") and a.get("token_expira"):
-                expira = datetime.fromisoformat(a["token_expira"].replace("Z", "+00:00"))
-                a["estado_cuenta"] = "pendiente" if ahora < expira else "expirada"
+                expira = _parse_utc(a.get("token_expira"))
+                a["estado_cuenta"] = "pendiente" if (expira and ahora < expira) else "expirada"
             else:
                 a["estado_cuenta"] = "sin_cuenta"
+
+            jugs = a.get("dim_jugador") or []
+            a["jugadores_activos"] = [
+                j["nombre"] for j in jugs
+                if j.get("nombre") and j.get("estado", "Activo") == "Activo"
+            ]
         return apoderados
     except Exception as e:
         logger.error(f"Error al obtener apoderados con estado: {e}")
@@ -1501,6 +1692,36 @@ def obtener_config_smtp_db() -> Optional[dict]:
     except Exception as e:
         logger.info(f"Sin config SMTP en Storage: {e}")
         return None
+
+
+_PLANTILLA_WSP_ARCHIVO = "plantilla_wsp.json"
+
+
+def obtener_plantilla_wsp_db() -> Optional[str]:
+    """Lee la plantilla personalizada de invitación WhatsApp desde Storage privado."""
+    try:
+        import json
+        raw = _get_admin_client().storage.from_(_SMTP_BUCKET).download(_PLANTILLA_WSP_ARCHIVO)
+        data = json.loads(raw.decode("utf-8"))
+        msg = data.get("mensaje")
+        return msg if isinstance(msg, str) and msg.strip() else None
+    except Exception:
+        return None
+
+
+def guardar_plantilla_wsp_db(mensaje: str) -> Optional[str]:
+    """Guarda la plantilla de invitación WhatsApp en Storage privado. Retorna None si OK."""
+    try:
+        import json
+        _bucket_config().upload(
+            _PLANTILLA_WSP_ARCHIVO,
+            json.dumps({"mensaje": mensaje}, ensure_ascii=False).encode("utf-8"),
+            file_options={"content-type": "application/json", "upsert": "true"},
+        )
+        return None
+    except Exception as e:
+        logger.error(f"Error al guardar plantilla WhatsApp: {e}")
+        return str(e)
 
 
 def guardar_config_smtp_db(cfg: dict) -> Optional[str]:
