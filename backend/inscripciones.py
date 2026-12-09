@@ -281,6 +281,8 @@ def crear_solicitud_inscripcion(datos: dict) -> dict:
                 "motivo": "error_interno",
                 "mensaje": "No pudimos registrar tu solicitud en este momento. Intenta nuevamente.",
             }
+        from backend.notificaciones import notificar_inscripcion_nueva
+        notificar_inscripcion_nueva(apo_nombre, len(jugadores_limpios))
         return {
             "ok": True,
             "motivo": "creada",

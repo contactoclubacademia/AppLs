@@ -7,7 +7,6 @@ Diseno corporativo: contenedores con borde, botones primary, iconos Material.
 =============================================================================
 """
 
-import io
 import logging
 import re
 import urllib.parse
@@ -38,6 +37,7 @@ from backend.plantilla_excel import (
     MAX_FILAS,
     METODOS_PAGO_VALIDOS,
     NOMBRES_COLUMNAS_PAGOS,
+    exportar_excel_corporativo,
     generar_plantilla_pagos,
 )
 
@@ -136,28 +136,40 @@ def _cb_guardar_pagos(pagos: list[dict], huella: str) -> None:
         ss["carga_pagos_guardando"] = False
     if guardados:
         ss["carga_pagos_huella_guardada"] = huella
+        from backend.notificaciones import notificar_carga_masiva
+        notificar_carga_masiva("pagos", guardados)
     ss["carga_pagos_resultado"] = {"guardados": guardados,
                                    "fallidos": [{"Fila Excel": f, "Motivo": m} for f, m in fallidos]}
 
 
 def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dict]) -> None:
     """Pestaña de carga masiva de pagos desde Excel con plantilla con validación en vivo."""
-    with st.container(border=True):
-        st.subheader(":material/upload_file: Carga Masiva de Pagos (Excel)")
-        st.write("Registra múltiples pagos de Mensualidad o Matrícula de una sola vez usando la plantilla oficial.")
 
-        st.markdown("##### 1. Descarga la plantilla")
-        st.caption(
-            "Incluye el catálogo actualizado de alumnos activos, listas desplegables y la columna "
-            "**resultado_validacion** en vivo (OK en verde o error en rojo con fila resaltada)."
+    def _step(n: int, titulo: str, caption: str = "") -> None:
+        st.markdown(
+            f'<div class="step-header">'
+            f'<span class="step-num">{n}</span>'
+            f'<span class="step-title">{titulo}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
         )
+        if caption:
+            st.markdown(f'<p class="step-caption">{caption}</p>', unsafe_allow_html=True)
+
+    with st.container(border=True):
+        st.subheader(":material/upload_file: Carga Masiva de Pagos")
+        st.caption("Registra múltiples pagos de Mensualidad o Matrícula de una sola vez usando la plantilla oficial.")
+
+        _step(1, "Descarga la plantilla",
+              "Incluye el catálogo actualizado de alumnos activos, listas desplegables y la columna "
+              "<b>resultado_validacion</b> en vivo (OK en verde o error en rojo con fila resaltada).")
         try:
             st.download_button(
                 label=":material/download: Descargar Plantilla de Pagos",
                 data=generar_plantilla_pagos(jugadores, lista_categorias, obtener_conceptos()),
                 file_name="Plantilla_Pagos.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="secondary",
+                type="primary",
                 key="dl_plantilla_pagos",
             )
         except Exception as e:  # noqa: BLE001
@@ -174,7 +186,7 @@ def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dic
                 st.warning(f"{len(res['fallidos'])} pago(s) no se pudieron guardar:", icon=":material/warning:")
                 st.dataframe(pd.DataFrame(res["fallidos"]), width="stretch", hide_index=True)
 
-        st.markdown("##### 2. Sube el Excel completado")
+        _step(2, "Sube el Excel completado")
         archivo = st.file_uploader("Selecciona el archivo de pagos (.xlsx)", type=["xlsx"], key="up_pagos_excel")
         if archivo is None:
             return
@@ -195,9 +207,9 @@ def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dic
             st.warning(aviso, icon=":material/warning:")
             return
 
-        st.markdown("##### 3. Revisa, corrige y guarda")
-        st.caption("Puedes corregir cualquier celda directamente aquí antes de guardar. "
-                   "«Fila Excel» es la fila de tu archivo.")
+        _step(3, "Revisa, corrige y guarda",
+              "Puedes corregir cualquier celda directamente aquí antes de guardar. "
+              "«Fila Excel» es la fila de tu archivo.")
 
         col_cfg = {
             "_index": st.column_config.Column(COL_FILA, disabled=True, width="small"),
@@ -632,14 +644,13 @@ def render_pagos() -> None:
 
                         st.dataframe(df_pagos, width="stretch", hide_index=True)
                         
-                        excel_buffer = io.BytesIO()
-                        with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
-                            df_pagos.to_excel(writer, index=False, sheet_name="Pagos")
-                        
                         st.write("")
                         st.download_button(
                             label=":material/download: Descargar Pagos en Excel",
-                            data=excel_buffer.getvalue(),
+                            data=exportar_excel_corporativo(
+                                {"Pagos": df_pagos},
+                                titulo="Historial de Pagos",
+                            ),
                             file_name="Historial_Pagos.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             type="secondary"
@@ -921,13 +932,13 @@ def render_pagos() -> None:
                 )
 
                 # Exportar Excel
-                buf = io.BytesIO()
                 df_exp = df[[c for c in cols_mostrar if c != "Contactar"]].copy()
-                with pd.ExcelWriter(buf, engine="openpyxl") as w:
-                    df_exp.to_excel(w, index=False, sheet_name=nombre_hoja)
                 st.download_button(
                     label=":material/download: Exportar a Excel",
-                    data=buf.getvalue(),
+                    data=exportar_excel_corporativo(
+                        {nombre_hoja: df_exp},
+                        titulo=f"{nombre_hoja} — {mes_nombre} {anio_morosos}",
+                    ),
                     file_name=f"{nombre_hoja}_{mes_nombre}_{anio_morosos}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     type="secondary",

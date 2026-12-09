@@ -40,6 +40,11 @@ import streamlit.components.v1 as components
 from html import escape as html_escape
 
 from backend.database import autenticar_usuario
+from backend.notificaciones import (
+    contar_no_leidas,
+    marcar_todas_leidas,
+    obtener_notificaciones,
+)
 from backend.sesion import (
     COOKIE_PAGINA,
     SESION_TTL_SEG,
@@ -106,13 +111,25 @@ def _render_topbar() -> None:
     user = st.session_state.user
     nombre_safe = html_escape(str(user['nombre']))
     rol_safe = html_escape(str(user['rol']))
-    # .mobile-appbar es la franja fija que en celular queda detras del boton
-    # del menu y del chip de usuario, para que el contenido no se vea pasar
-    # por debajo al hacer scroll. En escritorio no se dibuja (display:none).
+    es_admin = user.get("rol") == "Administrador"
+
+    n_no_leidas = 0
+    if es_admin:
+        try:
+            n_no_leidas = contar_no_leidas()
+        except Exception:
+            pass
+
+    badge_html = ""
+    if es_admin and n_no_leidas > 0:
+        badge_html = (
+            f'<span class="notif-badge">{n_no_leidas if n_no_leidas <= 99 else "99+"}</span>'
+        )
+
     st.markdown(f"""
         <div class="mobile-appbar"></div>
         <div class="topbar-chip">
-            <span class="topbar-dot"></span>{nombre_safe} · {rol_safe}
+            <span class="topbar-dot"></span>{nombre_safe} · {rol_safe}{badge_html}
         </div>
     """, unsafe_allow_html=True)
 
@@ -136,6 +153,85 @@ def _route(seleccion: str) -> None:
         getattr(module, func_name)()
 
 
+def _render_notificaciones_sidebar() -> None:
+    """Muestra el panel de notificaciones en el sidebar para el administrador."""
+    from backend.notificaciones import marcar_leida
+
+    n_no_leidas = 0
+    try:
+        n_no_leidas = contar_no_leidas()
+    except Exception:
+        return
+
+    badge = f"  **({n_no_leidas})**" if n_no_leidas else ""
+    label = f":material/notifications_active: Notificaciones{badge}" if n_no_leidas else ":material/notifications: Notificaciones"
+
+    with st.expander(label, expanded=False):
+        if n_no_leidas > 0:
+            if st.button(":material/done_all: Marcar todas leídas", use_container_width=True, key="btn_marcar_todas"):
+                marcar_todas_leidas()
+                st.rerun()
+
+        notifs = obtener_notificaciones()
+        if not notifs:
+            st.caption("Sin notificaciones nuevas.")
+        else:
+            for n in notifs[:15]:
+                leida = n.get("leida", False)
+                titulo = n.get("titulo", "")
+                mensaje = n.get("mensaje", "")
+                created = n.get("created_at", "")
+                hace = ""
+                if created:
+                    try:
+                        from datetime import datetime
+                        dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                        hace = _tiempo_relativo(dt)
+                    except Exception:
+                        pass
+
+                indicador = "🔴 " if not leida else ""
+                peso = "600" if not leida else "400"
+                st.markdown(
+                    f'<div style="padding:5px 0;border-bottom:1px solid #333;{"opacity:0.55;" if leida else ""}">'
+                    f'<span style="font-size:12px;font-weight:{peso};">'
+                    f'{indicador}{titulo}</span>'
+                    f'<br><span style="font-size:11px;color:#999;">{mensaje}</span>'
+                    f'<br><span style="font-size:10px;color:#666;">{hace}</span>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+                if not leida:
+                    if st.button("Leída", key=f"ml_{n['id']}", type="tertiary"):
+                        marcar_leida(n["id"])
+                        st.rerun()
+
+
+def _tiempo_relativo(dt) -> str:
+    """Convierte un datetime a texto relativo (hace X minutos/horas/días)."""
+    from datetime import datetime, timezone
+    ahora = datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        from datetime import timezone as tz
+        dt = dt.replace(tzinfo=tz.utc)
+    diff = ahora - dt
+    segundos = int(diff.total_seconds())
+    if segundos < 60:
+        return "hace un momento"
+    minutos = segundos // 60
+    if minutos < 60:
+        return f"hace {minutos} min"
+    horas = minutos // 60
+    if horas < 24:
+        return f"hace {horas}h"
+    dias = horas // 24
+    if dias == 1:
+        return "ayer"
+    if dias < 30:
+        return f"hace {dias} días"
+    return dt.strftime("%d/%m/%Y")
+
+
 def render_sidebar() -> str:
     """Renderiza el menu lateral segun el rol del usuario. Retorna la opcion elegida."""
     from pages.login import _logo_data_uri
@@ -156,11 +252,15 @@ def render_sidebar() -> str:
             unsafe_allow_html=True,
         )
 
+        # ── Panel de notificaciones (solo Administrador) ──
+        if rol == "Administrador":
+            _render_notificaciones_sidebar()
+
         opciones_disponibles = st.session_state.user.get("permisos") or []
-        
+
         # Módulos válidos del sistema
         modulos_validos = ["Inicio", "Registrar Jugador", "Plantillas", "Control de Asistencia", "Mi QR", "Categorias", "Pagos", "Administración", "Portal Apoderado"]
-        
+
         if rol == "Administrador":
             opciones = ["Registrar Jugador", "Plantillas", "Control de Asistencia", "Categorias", "Pagos", "Administración"]
         elif rol == "Apoderado":

@@ -134,6 +134,8 @@ def render_registro() -> None:
             if guardar_jugador(jugador):
                 cat_nombre = categoria_sel["nombre"] if isinstance(categoria_sel, dict) else "Sin categoría"
                 st.session_state.msg_exito_registro = f"Jugador {nombre_jugador} registrado correctamente en la categoría {cat_nombre}."
+                from backend.notificaciones import notificar_jugador_registrado
+                notificar_jugador_registrado(nombre_jugador, cat_nombre)
                 st.session_state.form_key_registro += 1
                 st.rerun()
 

@@ -190,6 +190,39 @@ def inject_css() -> None:
         .sidebar-spacer { margin-top: 30px; }
         .sidebar-footer-note { font-size: 11px; color: #7A7A7A; text-align: center; margin-top: 10px; }
 
+        /* ==================== NOTIFICACIONES (sidebar expander) ==================== */
+        [data-testid="stSidebar"] [data-testid="stExpander"] {
+            background: #222 !important;
+            border: 1px solid #333 !important;
+            border-radius: 10px !important;
+            margin-bottom: 12px !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"] summary {
+            padding: 8px 12px !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"] summary p {
+            font-size: 13px !important;
+            font-weight: 500 !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"]:hover {
+            border-color: #C8102E !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpanderDetails"] {
+            max-height: 380px;
+            overflow-y: auto;
+            padding: 4px 10px 10px 10px !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpanderDetails"] button {
+            background: transparent !important;
+            border: 1px solid #444 !important;
+            border-radius: 6px !important;
+            font-size: 11px !important;
+            padding: 2px 8px !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpanderDetails"] button:hover {
+            border-color: #C8102E !important;
+        }
+
         /* ==================== SIDEBAR NAV (st.radio como menú) ==================== */
         /* Ocultar el circulo del radio */
         [data-testid="stSidebar"] [data-testid="stRadio"] > div[role="radiogroup"] > label > div:first-child {
@@ -305,6 +338,42 @@ def inject_css() -> None:
             color: #FFFFFF !important;
         }
 
+        /* ==================== PASOS DE CARGA MASIVA ==================== */
+        .step-header {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin: 20px 0 10px 0;
+            padding-bottom: 8px;
+            border-bottom: 2px solid #F0F1F4;
+        }
+        .step-header:first-of-type { margin-top: 8px; }
+        .step-num {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 32px;
+            height: 32px;
+            min-width: 32px;
+            border-radius: 50%;
+            background: #C8102E;
+            color: #FFFFFF;
+            font-size: 15px;
+            font-weight: 700;
+            font-family: 'Poppins', sans-serif;
+        }
+        .step-title {
+            font-size: 15px;
+            font-weight: 600;
+            color: #1A1A1E;
+        }
+        .step-caption {
+            font-size: 12.5px;
+            color: #6B7280;
+            margin: 0 0 10px 44px;
+            line-height: 1.5;
+        }
+
         /* ==================== HEADERS DE PÁGINA ==================== */
         .page-header {
             border-left: 6px solid #C8102E;
@@ -337,6 +406,28 @@ def inject_css() -> None:
         .topbar-dot {
             display: inline-block; width: 8px; height: 8px; border-radius: 50%;
             background: #22C55E; margin-right: 6px; flex-shrink: 0;
+        }
+
+        /* ==================== BADGE DE NOTIFICACIONES ==================== */
+        .notif-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 20px;
+            height: 20px;
+            padding: 0 6px;
+            margin-left: 8px;
+            background: #C8102E;
+            color: #FFFFFF;
+            font-size: 11px;
+            font-weight: 700;
+            border-radius: 10px;
+            line-height: 1;
+            animation: notif-pulse 2s ease-in-out infinite;
+        }
+        @keyframes notif-pulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(200, 16, 46, 0.4); }
+            50% { box-shadow: 0 0 0 6px rgba(200, 16, 46, 0); }
         }
 
         /* ==================== LOGIN ====================

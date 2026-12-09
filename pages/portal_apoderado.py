@@ -782,6 +782,9 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict, cargo_matricula=N
 
                 if guardar_comprobante_pendiente(datos):
                     obtener_comprobantes_apoderado.clear()
+                    from backend.notificaciones import notificar_comprobante_pendiente
+                    apo_nombre = st.session_state.get("user", {}).get("nombre", "Apoderado")
+                    notificar_comprobante_pendiente(apo_nombre, jugador.get("nombre", ""), f"{mes_sel} {int(anio_sel)}")
                     st.session_state["msg_portal_ok"] = (
                         f"Comprobante de {mes_sel} {int(anio_sel)} enviado correctamente. "
                         "El administrador lo revisará pronto."
