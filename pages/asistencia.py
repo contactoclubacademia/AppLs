@@ -10,6 +10,7 @@ historial mensual con filtros sin pérdida de vista.
 import base64
 import hashlib
 import io
+import logging
 import re
 from datetime import date, datetime
 from html import escape as html_escape
@@ -32,6 +33,9 @@ from backend.database import (
     obtener_profesores,
     registrar_asistencia_profesor_individual,
 )
+from backend.carga_masiva import (COL_FILA, clave_rut, clave_texto,
+                                  fila_de, huella_archivo, leer_excel,
+                                  limpiar_celda, parsear_fecha)
 from backend.plantilla_excel import (
     ESTADOS_ASISTENCIA_VALIDOS,
     MAX_FILAS,
@@ -1758,85 +1762,66 @@ def _render_asistencia_profesores(categorias: list) -> None:
 
 
 def _norm_rut_asist(rut: str) -> str:
-    return re.sub(r"[\.\-\s]+", "", str(rut or "")).upper()
-
-
-def _limpiar_celda_asist(val) -> str:
-    if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
-        return ""
-    if isinstance(val, (datetime, date, pd.Timestamp)):
-        return val.strftime("%d/%m/%Y")
-    if isinstance(val, float) and val.is_integer():
-        return str(int(val))
-    return str(val).strip()
-
-
-def _parsear_fecha_asist(val_str: str) -> date | None:
-    txt = str(val_str or "").strip().split(" ")[0].split("T")[0]
-    if not txt:
-        return None
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%Y/%m/%d", "%d/%m/%y"):
-        try:
-            dt = datetime.strptime(txt, fmt).date()
-            if date(2023, 1, 1) <= dt <= date(2035, 12, 31):
-                return dt
-        except ValueError:
-            continue
-    return None
+    return clave_rut(rut)
 
 
 def _cargar_df_asistencia(archivo):
-    """Lee el Excel de carga masiva de asistencia y valida su estructura."""
-    cols_requeridas = ["fecha_sesion", "rut_jugador", "categoria", "estado"]
+    """Lee el Excel de asistencia. Devuelve (df, error, aviso, info). Nunca lanza excepción."""
+    return leer_excel(
+        archivo, NOMBRES_COLUMNAS_ASISTENCIA,
+        requeridas=["fecha_sesion", "rut_jugador", "categoria", "estado"],
+        alias={"fecha_sesion": ["fecha"], "rut_jugador": ["rut"], "categoria": ["categoría"],
+               "observacion": ["observación", "observaciones"]},
+        nombre_hoja="Asistencia", max_filas=MAX_FILAS,
+    )
+
+
+def _validar_fila_asist(row, jugadores_por_rut: dict, cat_por_nombre: dict, conteo_dups: dict):
+    """Devuelve (registro | None, motivo). Nunca lanza excepción."""
     try:
-        hojas = pd.read_excel(archivo, sheet_name=None)
-    except Exception:
-        return None, "No se pudo leer el archivo. Sube un Excel (.xlsx) válido generado con la plantilla.", None
+        dt_ses = parsear_fecha(row.get("fecha_sesion", ""), maximo=min(date(2035, 12, 31), date.today()))
+        rut_raw = limpiar_celda(row.get("rut_jugador", ""))
+        cat_raw = limpiar_celda(row.get("categoria", ""))
+        est_raw = clave_texto(row.get("estado", ""))
+        obs_raw = limpiar_celda(row.get("observacion", ""))
+        jug = jugadores_por_rut.get(_norm_rut_asist(rut_raw))
 
-    if not hojas:
-        return None, "El archivo no tiene ninguna hoja con datos.", None
-
-    df = None
-    for datos in hojas.values():
-        cols = {str(c).strip() for c in datos.columns}
-        if all(col in cols for col in cols_requeridas):
-            df = datos
-            break
-    if df is None:
-        clave = next((k for k in hojas if str(k).strip().lower() == "asistencia"), None)
-        df = hojas[clave] if clave is not None else next(iter(hojas.values()))
-
-    df = df.copy()
-    df.columns = [str(c).strip() for c in df.columns]
-    df = df.loc[:, ~df.columns.duplicated()]
-
-    faltantes = [c for c in cols_requeridas if c not in df.columns]
-    if faltantes:
-        return None, (
-            "Al archivo le faltan columnas de la plantilla de asistencia: "
-            + ", ".join(f"«{c}»" for c in faltantes)
-            + ". Descarga la plantilla oficial y no renombres los encabezados de la fila 1."
-        ), None
-
-    if "observacion" not in df.columns:
-        df["observacion"] = ""
-
-    df = df[NOMBRES_COLUMNAS_ASISTENCIA].copy()
-    for c in df.columns:
-        df[c] = df[c].map(_limpiar_celda_asist)
-
-    df = df[~df.apply(lambda r: all(not str(r[c]).strip() for c in cols_requeridas), axis=1)].reset_index(drop=True)
-    if len(df) == 0:
-        return None, None, "El archivo no tiene filas con datos. Completa la hoja «Asistencia» y vuelve a subirlo."
-    if len(df) > MAX_FILAS:
-        return None, f"El archivo no puede tener más de {MAX_FILAS} registros.", None
-    return df, None, None
+        if not dt_ses:
+            return None, "fecha_sesion: Ingresa una fecha válida (DD/MM/AAAA, desde 2023 y no futura)"
+        if not rut_raw:
+            return None, "rut_jugador: Campo obligatorio"
+        if not jug:
+            return None, "rut_jugador: Jugador no encontrado en alumnos activos"
+        if not cat_raw:
+            return None, "categoria: Campo obligatorio"
+        cat_obj = cat_por_nombre.get(clave_texto(cat_raw))
+        if not cat_obj or cat_obj["id"] != jug.get("categoria_id"):
+            return None, f"categoria: La categoría no coincide con la del jugador (pertenece a {jug.get('categoria', 'otra')})"
+        est_match = next((e for e in ESTADOS_ASISTENCIA_VALIDOS if clave_texto(e) == est_raw), None)
+        if not est_match:
+            return None, "estado: Debe ser Presente, Ausente o Justificado"
+        if conteo_dups.get((dt_ses.isoformat(), _norm_rut_asist(rut_raw)), 0) > 1:
+            return None, "rut_jugador: Registro duplicado para esta fecha"
+        if len(obs_raw) > 300:
+            return None, "observacion: Máximo 300 caracteres"
+        if obs_raw.startswith(("=", "+", "-", "@")):
+            return None, "observacion: No puede empezar con = + - @"
+        return {
+            "fecha_iso": dt_ses.isoformat(),
+            "categoria_id": cat_obj["id"],
+            "jugador_id": jug["id"],
+            "estado": est_match,
+            "observacion": obs_raw,
+        }, ""
+    except Exception as e:  # noqa: BLE001 - una fila rara nunca debe tumbar la pantalla
+        logging.getLogger(__name__).exception(f"Error validando fila de asistencia: {e}")
+        return None, "Dato no reconocido en la fila; revísala"
 
 
 def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
     """Vista de carga masiva de asistencia desde Excel con validación en vivo."""
     cat_ids_permitidas = {c["id"] for c in categorias}
-    cat_por_nombre = {str(c.get("nombre", "")).strip().lower(): c for c in categorias}
+    cat_por_nombre = {clave_texto(c.get("nombre", "")): c for c in categorias}
     todos_jugadores = obtener_jugadores()
     jugadores_alcance = [
         j for j in todos_jugadores
@@ -1856,25 +1841,37 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
             "**resultado_validacion** en vivo (OK en verde o error en rojo si la categoría no coincide con el jugador)."
         )
         try:
-            plantilla_bytes = generar_plantilla_asistencia(jugadores_alcance, categorias)
             st.download_button(
                 label=":material/download: Descargar Plantilla de Asistencia",
-                data=plantilla_bytes,
+                data=generar_plantilla_asistencia(jugadores_alcance, categorias),
                 file_name="Plantilla_Asistencia.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="secondary",
                 key="dl_plantilla_asistencia",
             )
-        except Exception as e:
-            st.error(f"No se pudo generar la plantilla de asistencia: {e}", icon=":material/error:")
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger(__name__).error(f"Error al generar plantilla de asistencia: {e}")
+            st.error("No se pudo generar la plantilla de asistencia. Intenta recargar la página.",
+                     icon=":material/error:")
+
+        res = st.session_state.pop("carga_asist_resultado", None)
+        if res:
+            if res["guardados"]:
+                st.success(f"Se guardaron {res['guardados']} registro(s) de asistencia en "
+                           f"{res['sesiones_ok']} sesión(es).", icon=":material/check_circle:")
+            if res["sesiones_err"]:
+                st.error(f"No se pudieron guardar {res['sesiones_err']} sesión(es): "
+                         + ", ".join(res["detalle_err"]), icon=":material/error:")
 
         st.markdown("##### 2. Sube el Excel completado")
-        archivo = st.file_uploader("Selecciona el archivo de asistencia", type=["xlsx", "xls"], key="up_asist_excel")
-
+        archivo = st.file_uploader("Selecciona el archivo de asistencia (.xlsx)", type=["xlsx"], key="up_asist_excel")
         if archivo is None:
             return
 
-        df_base, error, aviso = _cargar_df_asistencia(archivo)
+        huella = huella_archivo(archivo)
+        df_base, error, aviso, info = _cargar_df_asistencia(archivo)
+        for m in info:
+            st.info(m, icon=":material/info:")
         if error:
             st.error(error, icon=":material/error:")
             return
@@ -1883,20 +1880,29 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
             return
 
         st.markdown("##### 3. Revisa, corrige y guarda")
-        st.caption("Puedes corregir cualquier celda directamente en la tabla antes de guardar.")
+        st.caption("Puedes corregir cualquier celda directamente en la tabla antes de guardar. "
+                   "Si una asistencia ya existía para ese día, se actualiza (no se duplica).")
+
+        # Los selectbox solo aceptan valores de la lista: normalizar lo escrito distinto
+        mapa_est = {clave_texto(e): e for e in ESTADOS_ASISTENCIA_VALIDOS}
+        df_base["estado"] = df_base["estado"].map(lambda v: mapa_est.get(clave_texto(v), v))
+        mapa_cat = {clave_texto(c["nombre"]): c["nombre"] for c in categorias}
+        df_base["categoria"] = df_base["categoria"].map(lambda v: mapa_cat.get(clave_texto(v), v))
 
         opciones_cat = [c["nombre"] for c in categorias]
         extras_cat = [v for v in df_base["categoria"].unique() if v and v not in opciones_cat]
+        extras_est = [v for v in df_base["estado"].unique() if v and v not in ESTADOS_ASISTENCIA_VALIDOS]
         col_cfg = {
+            "_index": st.column_config.Column(COL_FILA, disabled=True, width="small"),
             "categoria": st.column_config.SelectboxColumn("categoria", options=opciones_cat + extras_cat, width="medium"),
-            "estado": st.column_config.SelectboxColumn("estado", options=ESTADOS_ASISTENCIA_VALIDOS, width="small"),
+            "estado": st.column_config.SelectboxColumn("estado", options=ESTADOS_ASISTENCIA_VALIDOS + extras_est, width="small"),
         }
         df_editado = st.data_editor(
             df_base,
-            key="carga_asist_editor",
+            key=f"carga_asist_editor_{huella[:12]}",
             width="stretch",
             num_rows="dynamic",
-            hide_index=True,
+            hide_index=False,
             column_config=col_cfg,
         )
 
@@ -1906,67 +1912,30 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
             if j.get("rut")
         }
 
-        # Contar duplicados (fecha_iso, rut_clave) dentro de la planilla
         conteo_dups: dict[tuple[str, str], int] = {}
         for _, row in df_editado.iterrows():
-            dt_t = _parsear_fecha_asist(str(row.get("fecha_sesion", "")))
-            rk = _norm_rut_asist(str(row.get("rut_jugador", "")))
+            dt_t = parsear_fecha(row.get("fecha_sesion", ""))
+            rk = _norm_rut_asist(row.get("rut_jugador", ""))
             if dt_t and rk:
                 k_dup = (dt_t.isoformat(), rk)
                 conteo_dups[k_dup] = conteo_dups.get(k_dup, 0) + 1
 
         validos: list[dict] = []
         problemas: list[dict] = []
-
-        for idx, row in df_editado.iterrows():
-            if all(not str(row.get(c, "")).strip() for c in ["fecha_sesion", "rut_jugador", "categoria", "estado"]):
+        for pos, (idx, row) in enumerate(df_editado.iterrows(), start=1):
+            if all(not limpiar_celda(row.get(c, "")) for c in ["fecha_sesion", "rut_jugador", "categoria", "estado"]):
                 continue
-            fila_num = int(idx) + 1
-            fecha_raw = str(row.get("fecha_sesion", "")).strip()
-            rut_raw = str(row.get("rut_jugador", "")).strip()
-            cat_raw = str(row.get("categoria", "")).strip()
-            est_raw = str(row.get("estado", "")).strip()
-            obs_raw = str(row.get("observacion", "")).strip()
-
-            rk = _norm_rut_asist(rut_raw)
-            jug = jugadores_por_rut.get(rk)
-            jug_nom = jug["nombre"] if jug else "(no encontrado)"
-
-            dt_ses = _parsear_fecha_asist(fecha_raw)
-            motivo = ""
-            if not dt_ses:
-                motivo = "fecha_sesion: Ingresa una fecha válida (DD/MM/AAAA)"
-            elif not rut_raw:
-                motivo = "rut_jugador: Campo obligatorio"
-            elif not jug:
-                motivo = "rut_jugador: Jugador no encontrado en alumnos activos"
-            elif not cat_raw:
-                motivo = "categoria: Campo obligatorio"
+            reg, motivo = _validar_fila_asist(row, jugadores_por_rut, cat_por_nombre, conteo_dups)
+            if reg:
+                validos.append(reg)
             else:
-                cat_obj = cat_por_nombre.get(cat_raw.lower())
-                if not cat_obj or cat_obj["id"] != jug.get("categoria_id"):
-                    motivo = f"categoria: La categoría no coincide con la del jugador (pertenece a {jug.get('categoria', 'otra')})"
-                else:
-                    est_match = next((e for e in ESTADOS_ASISTENCIA_VALIDOS if e.lower() == est_raw.lower()), None)
-                    if not est_match:
-                        motivo = "estado: Debe ser Presente, Ausente o Justificado"
-                    elif conteo_dups.get((dt_ses.isoformat(), rk), 0) > 1:
-                        motivo = "rut_jugador: Registro duplicado para esta fecha"
-                    else:
-                        validos.append({
-                            "fecha_iso": dt_ses.isoformat(),
-                            "categoria_id": cat_obj["id"],
-                            "jugador_id": jug["id"],
-                            "estado": est_match,
-                            "observacion": obs_raw,
-                        })
-
-            if motivo:
+                rut_raw = limpiar_celda(row.get("rut_jugador", ""))
+                jug = jugadores_por_rut.get(_norm_rut_asist(rut_raw))
                 problemas.append({
-                    "Fila": fila_num,
-                    "Fecha": fecha_raw or "(vacío)",
+                    "Fila Excel": fila_de(idx, pos),
+                    "Fecha": limpiar_celda(row.get("fecha_sesion", "")) or "(vacío)",
                     "RUT": rut_raw or "(vacío)",
-                    "Jugador": jug_nom,
+                    "Jugador": jug["nombre"] if jug else "(no encontrado)",
                     "resultado_validacion": motivo,
                 })
 
@@ -1975,10 +1944,8 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
         cB.metric("Con problemas", len(problemas))
 
         if problemas:
-            st.warning(
-                "Estas filas tienen observaciones. Corrígelas en la tabla de arriba:",
-                icon=":material/warning:",
-            )
+            st.warning("Estas filas tienen observaciones y NO se guardarán. Corrígelas en la tabla de arriba:",
+                       icon=":material/warning:")
             st.dataframe(pd.DataFrame(problemas), width="stretch", hide_index=True)
 
         if st.button(
@@ -1996,24 +1963,26 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
                     "observacion": item["observacion"],
                 })
 
-            total_guardados = 0
-            sesiones_ok = 0
-            sesiones_err = 0
-            with st.spinner("Guardando asistencias en la base de datos..."):
+            nombre_cat = {c["id"]: c["nombre"] for c in categorias}
+            total_guardados, sesiones_ok, detalle_err = 0, 0, []
+            with st.spinner(f"Guardando {len(validos)} asistencia(s) en {len(agrupado)} sesión(es)..."):
                 for (f_iso, cid), regs in agrupado.items():
-                    if guardar_asistencia(f_iso, cid, regs):
+                    try:
+                        ok = guardar_asistencia(f_iso, cid, regs)
+                    except Exception as e:  # noqa: BLE001
+                        logging.getLogger(__name__).error(f"Asistencia {f_iso}/{cid}: {e}")
+                        ok = False
+                    if ok:
                         total_guardados += len(regs)
                         sesiones_ok += 1
                     else:
-                        sesiones_err += 1
+                        detalle_err.append(f"{nombre_cat.get(cid, cid)} {f_iso}")
 
-            if total_guardados > 0:
-                st.success(
-                    f"Se guardaron {total_guardados} registro(s) de asistencia en {sesiones_ok} sesión(es).",
-                    icon=":material/check_circle:",
-                )
-            if sesiones_err > 0:
-                st.error(f"No se pudieron guardar {sesiones_err} sesión(es). Revisa el detalle arriba.")
+            st.session_state["carga_asist_resultado"] = {
+                "guardados": total_guardados, "sesiones_ok": sesiones_ok,
+                "sesiones_err": len(detalle_err), "detalle_err": detalle_err,
+            }
+            st.rerun()
 
 
 def render_asistencia() -> None:
