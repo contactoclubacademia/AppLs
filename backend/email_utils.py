@@ -58,14 +58,22 @@ def probar_conexion(cfg: dict) -> Optional[str]:
         return f"{type(e).__name__}: {e}"
 
 
-def enviar_correo(cfg: dict, destino: str, asunto: str, cuerpo: str) -> Optional[str]:
-    """Envía un correo. Retorna None si OK, o el mensaje de error."""
+def enviar_correo(
+    cfg: dict,
+    destino: str,
+    asunto: str,
+    cuerpo: str,
+    html: Optional[str] = None,
+) -> Optional[str]:
+    """Envía un correo (texto plano y opcionalmente HTML). Retorna None si OK, o el mensaje de error."""
     try:
         msg = EmailMessage()
         msg["Subject"] = asunto
         msg["From"] = formataddr((cfg.get("from_name") or "", cfg["from_email"]))
         msg["To"] = destino
         msg.set_content(cuerpo)
+        if html:
+            msg.add_alternative(html, subtype="html")
         server = _conectar(cfg)
         server.send_message(msg)
         server.quit()
