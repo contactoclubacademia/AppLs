@@ -474,11 +474,12 @@ def render_plantillas() -> None:
             st.markdown("##### 1. Descarga la plantilla")
             st.caption(
                 "La plantilla trae las categorías actuales como lista desplegable, "
-                "validaciones e instrucciones. Se genera actualizada cada vez que la descargas."
+                "columna **resultado_validacion** en vivo (OK en verde o error en rojo) "
+                "e instrucciones. Se genera actualizada cada vez que la descargas."
             )
 
             try:
-                template_data = generar_plantilla_jugadores(categorias)
+                template_data = generar_plantilla_jugadores(categorias, jugadores_existentes=jugadores_todos)
                 st.download_button(
                     label=":material/download: Descargar Plantilla Oficial",
                     data=template_data,
