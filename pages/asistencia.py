@@ -1818,6 +1818,38 @@ def _validar_fila_asist(row, jugadores_por_rut: dict, cat_por_nombre: dict, cont
         return None, "Dato no reconocido en la fila; revísala"
 
 
+def _cb_guardar_asistencia(validos: list[dict], nombre_cat: dict, huella: str) -> None:
+    """Callback del botón Guardar (no lo interrumpe un segundo clic). Idempotente."""
+    ss = st.session_state
+    if ss.get("carga_asist_huella_guardada") == huella or ss.get("carga_asist_guardando"):
+        return
+    ss["carga_asist_guardando"] = True
+    agrupado: dict[tuple[str, str], list[dict]] = {}
+    for item in validos:
+        agrupado.setdefault((item["fecha_iso"], item["categoria_id"]), []).append({
+            "jugador_id": item["jugador_id"], "estado": item["estado"], "observacion": item["observacion"],
+        })
+    total, ok_ses, err = 0, 0, []
+    try:
+        for (f_iso, cid), regs in agrupado.items():
+            try:
+                ok = guardar_asistencia(f_iso, cid, regs)
+            except Exception as e:  # noqa: BLE001
+                logging.getLogger(__name__).error(f"Asistencia {f_iso}/{cid}: {e}")
+                ok = False
+            if ok:
+                total += len(regs)
+                ok_ses += 1
+            else:
+                err.append(f"{nombre_cat.get(cid, cid)} {f_iso}")
+    finally:
+        ss["carga_asist_guardando"] = False
+    if total:
+        ss["carga_asist_huella_guardada"] = huella
+    ss["carga_asist_resultado"] = {"guardados": total, "sesiones_ok": ok_ses,
+                                   "sesiones_err": len(err), "detalle_err": err}
+
+
 def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
     """Vista de carga masiva de asistencia desde Excel con validación en vivo."""
     cat_ids_permitidas = {c["id"] for c in categorias}
@@ -1869,6 +1901,10 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
             return
 
         huella = huella_archivo(archivo)
+        if huella and huella == st.session_state.get("carga_asist_huella_guardada"):
+            st.info("Este archivo ya se guardó. Para cargar otro, quítalo y sube uno nuevo.",
+                    icon=":material/task_alt:")
+            return
         df_base, error, aviso, info = _cargar_df_asistencia(archivo)
         for m in info:
             st.info(m, icon=":material/info:")
@@ -1948,41 +1984,15 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
                        icon=":material/warning:")
             st.dataframe(pd.DataFrame(problemas), width="stretch", hide_index=True)
 
-        if st.button(
+        st.button(
             f"Guardar {len(validos)} asistencia(s)",
             type="primary",
             width="stretch",
             disabled=len(validos) == 0,
             key="btn_guardar_asist_masivo",
-        ):
-            agrupado: dict[tuple[str, str], list[dict]] = {}
-            for item in validos:
-                agrupado.setdefault((item["fecha_iso"], item["categoria_id"]), []).append({
-                    "jugador_id": item["jugador_id"],
-                    "estado": item["estado"],
-                    "observacion": item["observacion"],
-                })
-
-            nombre_cat = {c["id"]: c["nombre"] for c in categorias}
-            total_guardados, sesiones_ok, detalle_err = 0, 0, []
-            with st.spinner(f"Guardando {len(validos)} asistencia(s) en {len(agrupado)} sesión(es)..."):
-                for (f_iso, cid), regs in agrupado.items():
-                    try:
-                        ok = guardar_asistencia(f_iso, cid, regs)
-                    except Exception as e:  # noqa: BLE001
-                        logging.getLogger(__name__).error(f"Asistencia {f_iso}/{cid}: {e}")
-                        ok = False
-                    if ok:
-                        total_guardados += len(regs)
-                        sesiones_ok += 1
-                    else:
-                        detalle_err.append(f"{nombre_cat.get(cid, cid)} {f_iso}")
-
-            st.session_state["carga_asist_resultado"] = {
-                "guardados": total_guardados, "sesiones_ok": sesiones_ok,
-                "sesiones_err": len(detalle_err), "detalle_err": detalle_err,
-            }
-            st.rerun()
+            on_click=_cb_guardar_asistencia,
+            args=(validos, {c["id"]: c["nombre"] for c in categorias}, huella),
+        )
 
 
 def render_asistencia() -> None:

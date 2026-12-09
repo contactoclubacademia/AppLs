@@ -120,6 +120,26 @@ def _validar_fila_pago(row, jugadores_por_rut: dict) -> tuple[dict | None, str]:
         return None, "Dato no reconocido en la fila; revísala"
 
 
+def _cb_guardar_pagos(pagos: list[dict], huella: str) -> None:
+    """Callback del botón Guardar (no lo interrumpe un segundo clic). Idempotente."""
+    ss = st.session_state
+    if ss.get("carga_pagos_huella_guardada") == huella or ss.get("carga_pagos_guardando"):
+        return
+    ss["carga_pagos_guardando"] = True
+    try:
+        from backend.carga_lote import guardar_pagos_lote
+        guardados, fallidos = guardar_pagos_lote(pagos)
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger(__name__).exception(f"Error inesperado en carga masiva de pagos: {e}")
+        guardados, fallidos = 0, [("todas", "error inesperado al guardar; intenta de nuevo")]
+    finally:
+        ss["carga_pagos_guardando"] = False
+    if guardados:
+        ss["carga_pagos_huella_guardada"] = huella
+    ss["carga_pagos_resultado"] = {"guardados": guardados,
+                                   "fallidos": [{"Fila Excel": f, "Motivo": m} for f, m in fallidos]}
+
+
 def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dict]) -> None:
     """Pestaña de carga masiva de pagos desde Excel con plantilla con validación en vivo."""
     with st.container(border=True):
@@ -264,24 +284,15 @@ def _render_carga_masiva_pagos(jugadores: list[dict], lista_categorias: list[dic
                                       key=f"incluir_dup_pagos_{huella[:12]}")
 
         a_guardar = validos + (posibles_dup if incluir_dup else [])
-        if st.button(
+        st.button(
             f"Guardar {len(a_guardar)} pago(s)",
             type="primary",
             width="stretch",
             disabled=len(a_guardar) == 0,
             key="btn_guardar_pagos_masivo",
-        ):
-            st.session_state["carga_pagos_huella_guardada"] = huella  # anti doble clic
-            from backend.carga_lote import guardar_pagos_lote
-            with st.spinner(f"Registrando {len(a_guardar)} pago(s)..."):
-                guardados, fallidos = guardar_pagos_lote([p for _, _, p in a_guardar])
-            if guardados == 0:
-                st.session_state.pop("carga_pagos_huella_guardada", None)
-            st.session_state["carga_pagos_resultado"] = {
-                "guardados": guardados,
-                "fallidos": [{"Fila Excel": f, "Motivo": m} for f, m in fallidos],
-            }
-            st.rerun()
+            on_click=_cb_guardar_pagos,
+            args=([p for _, _, p in a_guardar], huella),
+        )
 
 
 def _ir_pag_pagos(state_key: str, nueva_pag: int) -> None:

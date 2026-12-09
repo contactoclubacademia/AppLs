@@ -172,12 +172,24 @@ def _revisar_carga(df, categorias, jugadores_existentes=None):
     return validos, pd.DataFrame(problemas), pd.DataFrame(avisos)
 
 
-def _procesar_carga_masiva(validos: list[dict]) -> tuple[int, list[dict]]:
-    """Guarda en lote solo las filas válidas. Devuelve (guardados, fallidos)."""
-    from backend.carga_lote import guardar_jugadores_lote
-    with st.spinner(f"Guardando {len(validos)} jugador(es)..."):
+def _cb_guardar_jugadores(validos: list[dict], huella: str) -> None:
+    """Callback del botón Guardar. Idempotente frente a doble clic."""
+    ss = st.session_state
+    if ss.get("carga_jug_huella_guardada") == huella or ss.get("carga_jug_guardando"):
+        return
+    ss["carga_jug_guardando"] = True
+    try:
+        from backend.carga_lote import guardar_jugadores_lote
         guardados, fallidos = guardar_jugadores_lote(validos)
-    return guardados, [{"Fila Excel": f, "Motivo": m} for f, m in fallidos]
+    except Exception as e:  # noqa: BLE001
+        logger.exception(f"Error inesperado en carga masiva de jugadores: {e}")
+        guardados, fallidos = 0, [("todas", "error inesperado al guardar; intenta de nuevo")]
+    finally:
+        ss["carga_jug_guardando"] = False
+    if guardados:
+        ss["carga_jug_huella_guardada"] = huella
+    ss["carga_jug_resultado"] = {"guardados": guardados,
+                                 "fallidos": [{"Fila Excel": f, "Motivo": m} for f, m in fallidos]}
 
 
 def _cargar_df(archivo):
@@ -269,17 +281,12 @@ def _render_carga_masiva_jugadores(categorias, jugadores_todos) -> None:
             st.info("Revisa estos avisos (no impiden guardar):", icon=":material/info:")
             st.dataframe(df_avisos, width="stretch", hide_index=True)
 
-        if st.button(f"Guardar {len(validos)} jugador(es)", type="primary", width="stretch",
-                     disabled=not validos, key="btn_guardar_jug_masivo",
-                     help=None if validos else "No hay filas válidas aún."):
-            # Anti doble clic: se marca antes de escribir para que un segundo
-            # clic (rerun) no vuelva a insertar el mismo archivo.
-            st.session_state["carga_jug_huella_guardada"] = huella
-            guardados, fallidos = _procesar_carga_masiva(validos)
-            if guardados == 0:
-                st.session_state.pop("carga_jug_huella_guardada", None)
-            st.session_state["carga_jug_resultado"] = {"guardados": guardados, "fallidos": fallidos}
-            st.rerun()
+        # El guardado corre en un callback: Streamlit no lo interrumpe si llega
+        # un segundo clic, y el candado evita que ese clic vuelva a insertar.
+        st.button(f"Guardar {len(validos)} jugador(es)", type="primary", width="stretch",
+                  disabled=not validos, key="btn_guardar_jug_masivo",
+                  help=None if validos else "No hay filas válidas aún.",
+                  on_click=_cb_guardar_jugadores, args=(validos, huella))
 
 
 def render_plantillas() -> None:
