@@ -81,6 +81,15 @@ def _formatear_nombres_jugadores(nombres: list[str]) -> str:
     return ", ".join(limpios[:-1]) + f" y {limpios[-1]}"
 
 
+_SOLICITUDES_POR_PAGINA_PEND = 5
+_SOLICITUDES_POR_PAGINA_HIST = 10
+
+
+def _ir_pagina_solicitudes(nueva_pag: int) -> None:
+    """Actualiza la página activa en la bandeja de solicitudes de inscripción."""
+    st.session_state["sol_insc_pag"] = nueva_pag
+
+
 def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
     """Bandeja de pre-inscripciones públicas: link compartible, interruptor y aprobación."""
     app_url = _resolver_app_url()
@@ -198,6 +207,22 @@ def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
         st.info(f"No hay solicitudes en estado **{estado_filtro}**.")
         return
 
+    # Paginación para evitar listas interminables hacia abajo
+    por_pagina = _SOLICITUDES_POR_PAGINA_PEND if estado_filtro == "Pendiente" else _SOLICITUDES_POR_PAGINA_HIST
+    if st.session_state.get("sol_insc_pag_ctx") != estado_filtro:
+        st.session_state["sol_insc_pag_ctx"] = estado_filtro
+        st.session_state["sol_insc_pag"] = 1
+
+    total_sol = len(solicitudes)
+    total_pags = max(1, (total_sol + por_pagina - 1) // por_pagina)
+    pag_actual = int(st.session_state.get("sol_insc_pag", 1))
+    pag_actual = max(1, min(pag_actual, total_pags))
+    st.session_state["sol_insc_pag"] = pag_actual
+
+    idx_ini = (pag_actual - 1) * por_pagina
+    idx_fin = min(idx_ini + por_pagina, total_sol)
+    solicitudes_pag = solicitudes[idx_ini:idx_fin]
+
     if estado_filtro == "Pendiente":
         if not categorias:
             st.warning("Debes crear al menos una categoría en el módulo **Categorías** antes de aprobar alumnos.")
@@ -208,13 +233,13 @@ def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
             for c in categorias
         }
 
-        for sol in solicitudes:
+        for pos, sol in enumerate(solicitudes_pag):
             sid = sol["id"]
             jugs = sol.get("jugadores") or []
             fecha_crea = str(sol.get("creado_en") or "")[:16].replace("T", " ")
             titulo = f"{sol.get('apoderado_nombre', 'Apoderado')} ({sol.get('apoderado_rut', '')}) · {len(jugs)} alumno(s) · {fecha_crea}"
 
-            with st.expander(titulo, expanded=True):
+            with st.expander(titulo, expanded=(pos == 0)):
                 st.markdown("**Datos del Apoderado** *(editables antes de confirmar)*")
                 ca1, ca2 = st.columns(2)
                 with ca1:
@@ -314,7 +339,7 @@ def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
                                 st.error(res_rj["mensaje"])
     else:
         filas = []
-        for sol in solicitudes:
+        for sol in solicitudes_pag:
             jugs_noms = ", ".join(j.get("nombre", "") for j in (sol.get("jugadores") or []))
             filas.append({
                 "Fecha": str(sol.get("creado_en") or "")[:16].replace("T", " "),
@@ -326,6 +351,84 @@ def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
                 "Motivo / Notas": sol.get("motivo_rechazo") or sol.get("comentarios") or "",
             })
         st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch")
+
+    # Barra de paginación inferior (compacta y responsive en una fila)
+    st.markdown(
+        """
+        <style>
+        .st-key-sol_insc_pag_bar {
+            margin-top: 10px;
+            padding-top: 10px;
+            border-top: 1px solid #ECEEF2;
+        }
+        .st-key-sol_insc_pag_bar [data-testid="stHorizontalBlock"] {
+            display: flex !important;
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            align-items: center !important;
+            gap: 8px !important;
+        }
+        .st-key-sol_insc_pag_bar [data-testid="stColumn"]:nth-child(1),
+        .st-key-sol_insc_pag_bar [data-testid="stColumn"]:nth-child(3) {
+            flex: 1 1 0 !important;
+            min-width: 0 !important;
+        }
+        .st-key-sol_insc_pag_bar [data-testid="stColumn"]:nth-child(2) {
+            flex: 1.5 1 0 !important;
+            min-width: 0 !important;
+        }
+        .sol-pag-info {
+            text-align: center;
+            line-height: 1.25;
+        }
+        .sol-pag-info strong {
+            display: block;
+            font-size: 13px;
+            color: #111827;
+        }
+        .sol-pag-info span {
+            display: block;
+            font-size: 11.5px;
+            color: #6B7280;
+            margin-top: 2px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    with st.container(key="sol_insc_pag_bar"):
+        p_prev, p_info, p_next = st.columns([1, 1.5, 1], vertical_alignment="center")
+        with p_prev:
+            st.button(
+                "Anterior",
+                icon=":material/chevron_left:",
+                type="secondary",
+                width="stretch",
+                disabled=pag_actual <= 1,
+                key="btn_sol_pag_prev",
+                on_click=_ir_pagina_solicitudes,
+                args=(pag_actual - 1,),
+            )
+        with p_info:
+            st.markdown(
+                f'<div class="sol-pag-info">'
+                f'<strong>Página {pag_actual} de {total_pags}</strong>'
+                f'<span>Mostrando {idx_ini + 1}–{idx_fin} de {total_sol}</span>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        with p_next:
+            st.button(
+                "Siguiente",
+                icon=":material/chevron_right:",
+                icon_position="right",
+                type="secondary",
+                width="stretch",
+                disabled=pag_actual >= total_pags,
+                key="btn_sol_pag_next",
+                on_click=_ir_pagina_solicitudes,
+                args=(pag_actual + 1,),
+            )
 
 
 def render_administracion() -> None:
