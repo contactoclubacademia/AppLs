@@ -24,6 +24,7 @@ from backend.utils import MESES
 
 _DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 _DIAS_CORTO = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+_REGISTROS_POR_PAGINA = 5
 
 _SVG_CAT = (
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
@@ -500,6 +501,74 @@ _INICIO_PROF_CSS = """
 .prof-pill-aus  { background: #FEE2E2; color: #991B1B; border: 1px solid #FCA5A5; }
 .prof-pill-just { background: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; }
 
+/* Paginación del historial de asistencia */
+.st-key-prof_hist_pag {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid #ECEEF2;
+}
+.st-key-prof_hist_pag [data-testid="stHorizontalBlock"] {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    align-items: center !important;
+    gap: 8px !important;
+}
+.st-key-prof_hist_pag [data-testid="stColumn"]:nth-child(1),
+.st-key-prof_hist_pag [data-testid="stColumn"]:nth-child(3) {
+    flex: 1 1 0 !important;
+    min-width: 0 !important;
+}
+.st-key-prof_hist_pag [data-testid="stColumn"]:nth-child(2) {
+    flex: 1.4 1 0 !important;
+    min-width: 0 !important;
+}
+.st-key-prof_hist_pag button {
+    min-height: 38px !important;
+    border-radius: 10px !important;
+    font-size: 13px !important;
+    font-weight: 600 !important;
+    padding: 6px 10px !important;
+    background: #FFFFFF !important;
+    color: #1F2937 !important;
+    border: 1.5px solid #D9DCE3 !important;
+    box-shadow: none !important;
+}
+.st-key-prof_hist_pag button:hover:not(:disabled) {
+    border-color: #C8102E !important;
+    color: #C8102E !important;
+    background: #FFF9FA !important;
+}
+.st-key-prof_hist_pag button:disabled {
+    opacity: 0.45 !important;
+    background: #F9FAFB !important;
+    color: #9CA3AF !important;
+    border-color: #E5E7EB !important;
+}
+.st-key-prof_hist_pag button p,
+.st-key-prof_hist_pag button span {
+    color: inherit !important;
+    white-space: nowrap !important;
+}
+.prof-pag-info {
+    text-align: center;
+    line-height: 1.25;
+}
+.prof-pag-info strong {
+    display: block;
+    font-size: 13px;
+    font-weight: 700;
+    color: #111827;
+    font-variant-numeric: tabular-nums;
+}
+.prof-pag-info span {
+    display: block;
+    font-size: 11.5px;
+    color: #6B7280;
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+}
+
 /* ==================== ADAPTACIÓN MÓVIL (<= 640px) ==================== */
 @media (max-width: 640px) {
     .prof-hero {
@@ -540,9 +609,22 @@ _INICIO_PROF_CSS = """
     .prof-stat-pill { padding: 8px 4px; }
     .prof-stat-pill strong { font-size: 16px; }
     .prof-stat-pill span { font-size: 10px; }
+
+    .st-key-prof_hist_pag button {
+        font-size: 12px !important;
+        padding: 6px 6px !important;
+        min-height: 36px !important;
+    }
+    .prof-pag-info strong { font-size: 12px; }
+    .prof-pag-info span { font-size: 10.5px; }
 }
 </style>
 """
+
+
+def _ir_pagina_asistencia(nueva_pagina: int) -> None:
+    """Actualiza la página activa del historial propio del profesor."""
+    st.session_state["inicio_prof_hist_pag"] = nueva_pagina
 
 
 def _formatear_fecha_legible(fecha_iso: str) -> str:
@@ -843,8 +925,26 @@ def render_inicio_profesor() -> None:
                 unsafe_allow_html=True,
             )
 
+            # Paginación del historial para mantener la vista compacta
+            ctx_hist = f"{pid}:{anio_sel}:{mes_num}"
+            if st.session_state.get("inicio_prof_hist_ctx") != ctx_hist:
+                st.session_state["inicio_prof_hist_ctx"] = ctx_hist
+                st.session_state["inicio_prof_hist_pag"] = 1
+
+            total_paginas = max(1, (n_tot + _REGISTROS_POR_PAGINA - 1) // _REGISTROS_POR_PAGINA)
+            pag_actual = int(st.session_state.get("inicio_prof_hist_pag", 1))
+            if pag_actual < 1:
+                pag_actual = 1
+            elif pag_actual > total_paginas:
+                pag_actual = total_paginas
+            st.session_state["inicio_prof_hist_pag"] = pag_actual
+
+            idx_inicio = (pag_actual - 1) * _REGISTROS_POR_PAGINA
+            idx_fin = min(idx_inicio + _REGISTROS_POR_PAGINA, n_tot)
+            registros_pagina = registros[idx_inicio:idx_fin]
+
             items_html = []
-            for r in registros:
+            for r in registros_pagina:
                 fecha_txt = _formatear_fecha_legible(r.get("fecha", ""))
                 est = r.get("estado", "")
                 obs = (r.get("observacion") or "").strip()
@@ -865,6 +965,38 @@ def render_inicio_profesor() -> None:
                     f'</div>'
                 )
             st.markdown(f'<div class="prof-asist-list">{"".join(items_html)}</div>', unsafe_allow_html=True)
+
+            with st.container(key="prof_hist_pag"):
+                p_prev, p_info, p_next = st.columns([1, 1.4, 1], vertical_alignment="center")
+                with p_prev:
+                    st.button(
+                        "Anterior",
+                        icon=":material/chevron_left:",
+                        width="stretch",
+                        disabled=pag_actual <= 1,
+                        key="inicio_prof_pag_prev",
+                        on_click=_ir_pagina_asistencia,
+                        args=(pag_actual - 1,),
+                    )
+                with p_info:
+                    st.markdown(
+                        f'<div class="prof-pag-info">'
+                        f'<strong>Página {pag_actual} de {total_paginas}</strong>'
+                        f'<span>Mostrando {idx_inicio + 1}–{idx_fin} de {n_tot}</span>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                with p_next:
+                    st.button(
+                        "Siguiente",
+                        icon=":material/chevron_right:",
+                        icon_position="right",
+                        width="stretch",
+                        disabled=pag_actual >= total_paginas,
+                        key="inicio_prof_pag_next",
+                        on_click=_ir_pagina_asistencia,
+                        args=(pag_actual + 1,),
+                    )
 
 
 if __name__ == "__main__":
