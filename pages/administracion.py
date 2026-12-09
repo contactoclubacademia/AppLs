@@ -447,13 +447,32 @@ def render_administracion() -> None:
     tab1, tab2, tab3, tab_apoderados, tab_legal, tab_correos = st.tabs(["Dashboard", "Profesores y Cuentas", "Control de Accesos", "Portal Apoderado", "Cumplimiento Legal", "Correos Automáticos"])
 
     with tab1:
-        st.subheader("Data Warehouse & BI")
-        
+        _LOOKER_DEFAULT = "https://lookerstudio.google.com/embed/reporting/92d59a3c-c1e0-40a5-b0b2-75dc213f757d"
+        looker_raw = str(st.secrets.get("LOOKER_URL", _LOOKER_DEFAULT)).strip()
+        if not looker_raw or "59c571af-52d8-4d7d-a9ac-6ae517461b12" in looker_raw:
+            looker_raw = _LOOKER_DEFAULT
+        looker_norm = looker_raw.replace("://datastudio.google.com/", "://lookerstudio.google.com/")
+        if "/reporting/" in looker_norm and "/embed/reporting/" not in looker_norm:
+            looker_embed = looker_norm.replace("/reporting/", "/embed/reporting/", 1)
+        else:
+            looker_embed = looker_norm
+        looker_full = looker_embed.replace("/embed/reporting/", "/reporting/", 1)
+
+        col_bi_t, col_bi_btn = st.columns([3, 1], vertical_alignment="center")
+        with col_bi_t:
+            st.subheader("Data Warehouse & BI")
+        with col_bi_btn:
+            st.link_button(
+                "Abrir pantalla completa",
+                url=looker_full,
+                icon=":material/open_in_new:",
+                width="stretch",
+            )
+
         st.success("El Dashboard se conecta directamente al Modelo Copo de Nieve (Snowflake) en tiempo real. No se requiere sincronización manual.", icon=":material/check_circle:")
 
         st.markdown("---")
-        looker_url = st.secrets.get("LOOKER_URL", "https://datastudio.google.com/embed/reporting/59c571af-52d8-4d7d-a9ac-6ae517461b12/page/qXG8F")
-        st.iframe(looker_url, width="stretch", height=800)
+        st.iframe(looker_embed, width="stretch", height=800)
 
     with tab2:
         st.subheader("Gestión de Cuentas")
