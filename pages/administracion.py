@@ -8,15 +8,324 @@ Solo accesible por Administradores.
 """
 
 
-import streamlit as st
-import pandas as pd
+from html import escape as html_escape
+from urllib.parse import urlsplit, urlunsplit
 
-from backend.database import (obtener_jugadores, obtener_categorias, obtener_pagos,
-                      obtener_usuarios, crear_usuario, actualizar_usuario, eliminar_usuario,
-                      obtener_apoderados_con_estado, generar_token_registro, construir_link_wsp,
-                      purgar_comprobantes_antiguos, destruir_datos_apoderado, destruir_datos_jugador)
-from backend.email_utils import obtener_config_smtp, probar_conexion, enviar_correo
-from backend.database import guardar_config_smtp_db
+import pandas as pd
+import streamlit as st
+
+from backend.database import (
+    actualizar_usuario,
+    construir_link_invitacion,
+    construir_link_wsp,
+    crear_usuario,
+    destruir_datos_apoderado,
+    destruir_datos_jugador,
+    eliminar_usuario,
+    generar_token_registro,
+    guardar_config_smtp_db,
+    guardar_plantilla_wsp_db,
+    obtener_apoderados_con_estado,
+    obtener_categorias,
+    obtener_jugadores,
+    obtener_pagos,
+    obtener_plantilla_wsp_db,
+    obtener_usuarios,
+    purgar_comprobantes_antiguos,
+)
+from backend.email_utils import enviar_correo, obtener_config_smtp, probar_conexion
+from backend.inscripciones import (
+    aprobar_solicitud_inscripcion,
+    contar_solicitudes_pendientes,
+    guardar_config_inscripcion,
+    inscripciones_habilitadas,
+    listar_solicitudes_inscripcion,
+    obtener_config_inscripcion,
+    rechazar_solicitud_inscripcion,
+)
+from ui.componentes.copiar_texto import boton_copiar_link
+
+_PLANTILLA_WSP_DEFAULT = (
+    "Hola {nombre_apoderado}, te invitamos al *Portal Academia La Serena*.\n\n"
+    "Desde aquí podrás ver los pagos y asistencia de *{nombre_jugador}*.\n\n"
+    "Accede aquí:\n{link_registro}\n\n"
+    "Este enlace vence en 7 días. ¡Te esperamos!"
+)
+
+
+def _resolver_app_url() -> str:
+    """Resuelve la URL base de la aplicación: secrets APP_URL > st.context.url > localhost."""
+    try:
+        sec_url = str(st.secrets.get("APP_URL", "")).strip()
+        if sec_url:
+            return sec_url.rstrip("/")
+    except Exception:
+        pass
+    try:
+        ctx_url = getattr(st.context, "url", None)
+        if ctx_url:
+            p = urlsplit(str(ctx_url))
+            if p.scheme in ("http", "https") and p.netloc:
+                return urlunsplit((p.scheme, p.netloc, p.path.rstrip("/"), "", "")).rstrip("/")
+    except Exception:
+        pass
+    return "http://localhost:8501"
+
+
+def _formatear_nombres_jugadores(nombres: list[str]) -> str:
+    limpios = [n.strip() for n in (nombres or []) if n and n.strip()]
+    if not limpios:
+        return "tu hijo/a"
+    if len(limpios) == 1:
+        return limpios[0]
+    return ", ".join(limpios[:-1]) + f" y {limpios[-1]}"
+
+
+def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
+    """Bandeja de pre-inscripciones públicas: link compartible, interruptor y aprobación."""
+    app_url = _resolver_app_url()
+    link_publico = f"{app_url.rstrip('/')}/?inscripcion=1"
+
+    # 1. Tarjeta superior: enlace público compartible + activar/pausar
+    with st.container(border=True):
+        st.markdown("#### :material/assignment_ind: Formulario Público de Inscripción")
+        st.caption(
+            "Comparte este enlace para que nuevos apoderados registren sus datos y los de sus hijos. "
+            "Nada entra a la base oficial hasta que tú lo apruebes abajo."
+        )
+        boton_copiar_link(link_publico, etiqueta="Copiar link público", key="copy_link_inscripcion_pub")
+
+        if "_cfg_insc_cache" not in st.session_state:
+            st.session_state["_cfg_insc_cache"] = obtener_config_inscripcion()
+        cfg_insc = st.session_state["_cfg_insc_cache"]
+
+        c_tog, c_btn_cfg = st.columns([2.2, 1.0], vertical_alignment="bottom")
+        with c_tog:
+            abiertas_val = st.toggle(
+                "Inscripciones públicas abiertas",
+                value=bool(cfg_insc.get("abiertas", True)),
+                key="tog_insc_abiertas",
+            )
+        mensaje_pausa_val = cfg_insc.get("mensaje_pausa", "")
+        if not abiertas_val:
+            mensaje_pausa_val = st.text_input(
+                "Mensaje mostrado mientras están pausadas",
+                value=mensaje_pausa_val,
+                key="txt_insc_pausa",
+            )
+        with c_btn_cfg:
+            if st.button("Guardar estado", type="secondary", width="stretch", key="btn_save_cfg_insc"):
+                err_cfg = guardar_config_inscripcion(abiertas_val, mensaje_pausa_val)
+                if err_cfg:
+                    st.error(f"No se pudo guardar la configuración: {err_cfg}")
+                else:
+                    st.session_state["_cfg_insc_cache"] = {
+                        "abiertas": abiertas_val,
+                        "mensaje_pausa": mensaje_pausa_val,
+                    }
+                    st.success("Estado de inscripciones actualizado.")
+
+    # 2. Verificar que la tabla exista en Supabase
+    if not inscripciones_habilitadas():
+        st.warning(
+            "Todavía falta crear la tabla `solicitudes_inscripcion` en tu Supabase. "
+            "Ejecuta el archivo `supabase/migrations/20261208_solicitudes_inscripcion.sql` en tu **SQL Editor** y luego pulsa Reintentar.",
+            icon=":material/database:",
+        )
+        if st.button("Ya ejecuté el SQL · Reintentar", type="primary", key="btn_retry_insc_tabla"):
+            inscripciones_habilitadas.clear()
+            st.rerun()
+        return
+
+    # Mostrar resultado de la última aprobación (con botón Copiar link + WhatsApp)
+    ult_aprob = st.session_state.get("ultima_solicitud_aprobada")
+    if ult_aprob:
+        with st.container(border=True):
+            st.success(ult_aprob["mensaje"], icon=":material/check_circle:")
+            if ult_aprob.get("ya_tenia_cuenta"):
+                st.info(
+                    f"**{ult_aprob['nombre_apoderado']}** ya tenía cuenta activa en el Portal Apoderado; "
+                    "los nuevos alumnos ya quedaron vinculados a su acceso.",
+                    icon=":material/info:",
+                )
+            else:
+                if ult_aprob.get("correo_enviado"):
+                    st.info(
+                        f"Correo de activación enviado automáticamente a **{ult_aprob.get('correo_apoderado', '')}**.",
+                        icon=":material/mark_email_read:",
+                    )
+                elif ult_aprob.get("error_correo"):
+                    st.warning(
+                        f"Inscripción aprobada, pero no se pudo enviar el correo automático ({ult_aprob['error_correo']}). "
+                        "Copia o envía el enlace por WhatsApp abajo.",
+                        icon=":material/warning:",
+                    )
+                if ult_aprob.get("link_invitacion"):
+                    boton_copiar_link(
+                        ult_aprob["link_invitacion"],
+                        etiqueta="Copiar link de activación",
+                        key=f"copy_aprob_{ult_aprob.get('apoderado_id', 'x')}",
+                    )
+                if ult_aprob.get("url_wsp"):
+                    wsp_safe = html_escape(ult_aprob["url_wsp"], quote=True)
+                    st.markdown(
+                        f'<a href="{wsp_safe}" target="_blank" rel="noopener noreferrer" '
+                        'style="display:block;text-align:center;background:#16A34A;color:#FFFFFF;'
+                        'padding:10px 14px;border-radius:10px;text-decoration:none;font-weight:700;'
+                        'font-size:13.5px;margin-top:8px;">'
+                        'Abrir WhatsApp con enlace de activación</a>',
+                        unsafe_allow_html=True,
+                    )
+            if st.button("Ocultar aviso", type="tertiary", key="btn_hide_ult_aprob"):
+                st.session_state.pop("ultima_solicitud_aprobada", None)
+                st.rerun()
+
+    # 3. Bandeja de solicitudes
+    c_f1, c_f2 = st.columns([2, 1], vertical_alignment="bottom")
+    with c_f1:
+        estado_filtro = st.selectbox(
+            "Filtrar solicitudes por estado",
+            ["Pendiente", "Aprobada", "Rechazada", "Todas"],
+            index=0,
+            key="filtro_sol_insc_estado",
+        )
+    with c_f2:
+        if st.button("Actualizar lista", icon=":material/refresh:", type="secondary", width="stretch", key="btn_ref_sol_insc"):
+            st.rerun()
+
+    solicitudes = listar_solicitudes_inscripcion(estado=estado_filtro)
+    if not solicitudes:
+        st.info(f"No hay solicitudes en estado **{estado_filtro}**.")
+        return
+
+    if estado_filtro == "Pendiente":
+        if not categorias:
+            st.warning("Debes crear al menos una categoría en el módulo **Categorías** antes de aprobar alumnos.")
+
+        cat_ids = [c["id"] for c in categorias]
+        cat_label = {
+            c["id"]: f"{c.get('nombre', 'Sin nombre')} ({c.get('profesor_nombre', 'Sin profesor')})"
+            for c in categorias
+        }
+
+        for sol in solicitudes:
+            sid = sol["id"]
+            jugs = sol.get("jugadores") or []
+            fecha_crea = str(sol.get("creado_en") or "")[:16].replace("T", " ")
+            titulo = f"{sol.get('apoderado_nombre', 'Apoderado')} ({sol.get('apoderado_rut', '')}) · {len(jugs)} alumno(s) · {fecha_crea}"
+
+            with st.expander(titulo, expanded=True):
+                st.markdown("**Datos del Apoderado** *(editables antes de confirmar)*")
+                ca1, ca2 = st.columns(2)
+                with ca1:
+                    ed_rut = st.text_input("RUT Apoderado", value=sol.get("apoderado_rut", ""), key=f"sol_rut_{sid}")
+                    ed_correo = st.text_input("Correo", value=sol.get("apoderado_correo", ""), key=f"sol_mail_{sid}")
+                    ed_emerg = st.text_input("Teléfono Emergencia", value=sol.get("telefono_emergencia", ""), key=f"sol_emg_{sid}")
+                with ca2:
+                    ed_nom = st.text_input("Nombre Apoderado", value=sol.get("apoderado_nombre", ""), key=f"sol_nom_{sid}")
+                    ed_tel = st.text_input("Teléfono / WhatsApp", value=sol.get("apoderado_telefono", ""), key=f"sol_tel_{sid}")
+
+                if sol.get("comentarios"):
+                    st.info(f"**Comentarios del apoderado:** {sol['comentarios']}", icon=":material/comment:")
+
+                st.markdown("**Alumnos a inscribir y asignación de categoría**")
+                jugs_editados: list[dict] = []
+                for idx, j in enumerate(jugs):
+                    cj1, cj2, cj3, cj4 = st.columns([1.1, 1.5, 1.0, 1.6])
+                    with cj1:
+                        jr = st.text_input("RUT", value=j.get("rut", ""), key=f"sol_jr_{sid}_{idx}")
+                    with cj2:
+                        jn = st.text_input("Nombre Alumno", value=j.get("nombre", ""), key=f"sol_jn_{sid}_{idx}")
+                    with cj3:
+                        jf = st.text_input("Nacimiento", value=str(j.get("fecha_nacimiento", "")), key=f"sol_jf_{sid}_{idx}")
+                    with cj4:
+                        cat_sel = st.selectbox(
+                            "Categoría *",
+                            options=cat_ids,
+                            format_func=lambda cid: cat_label.get(cid, cid),
+                            key=f"sol_jc_{sid}_{idx}",
+                            disabled=not cat_ids,
+                        ) if cat_ids else None
+                    jugs_editados.append({
+                        "rut": jr,
+                        "nombre": jn,
+                        "fecha_nacimiento": jf,
+                        "categoria_id": cat_sel,
+                    })
+
+                enviar_mail_auto = st.checkbox(
+                    "Enviar automáticamente el correo de bienvenida con enlace de activación (SMTP)",
+                    value=True,
+                    key=f"sol_smtp_{sid}",
+                )
+
+                act1, act2 = st.columns([1.4, 1.6], vertical_alignment="bottom")
+                with act1:
+                    if st.button(
+                        "Aprobar e inscribir",
+                        icon=":material/check_circle:",
+                        type="primary",
+                        width="stretch",
+                        disabled=not cat_ids,
+                        key=f"btn_aprobar_sol_{sid}",
+                    ):
+                        with st.spinner("Registrando apoderado, alumnos y enlace de acceso..."):
+                            res_ap = aprobar_solicitud_inscripcion(
+                                solicitud_id=sid,
+                                datos_apoderado={
+                                    "rut": ed_rut,
+                                    "nombre": ed_nom,
+                                    "correo": ed_correo,
+                                    "telefono": ed_tel,
+                                    "telefono_emergencia": ed_emerg,
+                                },
+                                jugadores_con_categoria=jugs_editados,
+                                app_url=app_url,
+                                enviar_correo_auto=enviar_mail_auto,
+                            )
+                        if res_ap["ok"]:
+                            st.session_state["ultima_solicitud_aprobada"] = res_ap
+                            st.rerun()
+                        else:
+                            st.error(res_ap["mensaje"])
+
+                with act2:
+                    c_mot, c_rej = st.columns([1.6, 1.0], vertical_alignment="bottom")
+                    with c_mot:
+                        motivo_rej = st.text_input(
+                            "Motivo rechazo (opcional)",
+                            placeholder="Ej: Datos duplicados o sin cupo",
+                            label_visibility="collapsed",
+                            key=f"sol_mot_{sid}",
+                        )
+                    with c_rej:
+                        if st.button(
+                            "Rechazar",
+                            icon=":material/cancel:",
+                            type="secondary",
+                            width="stretch",
+                            key=f"btn_rechazar_sol_{sid}",
+                        ):
+                            res_rj = rechazar_solicitud_inscripcion(sid, motivo=motivo_rej)
+                            if res_rj["ok"]:
+                                st.session_state.msg_admin = "Solicitud rechazada."
+                                st.rerun()
+                            else:
+                                st.error(res_rj["mensaje"])
+    else:
+        filas = []
+        for sol in solicitudes:
+            jugs_noms = ", ".join(j.get("nombre", "") for j in (sol.get("jugadores") or []))
+            filas.append({
+                "Fecha": str(sol.get("creado_en") or "")[:16].replace("T", " "),
+                "Estado": sol.get("estado", ""),
+                "Apoderado": sol.get("apoderado_nombre", ""),
+                "RUT": sol.get("apoderado_rut", ""),
+                "Correo": sol.get("apoderado_correo", ""),
+                "Alumnos": jugs_noms,
+                "Motivo / Notas": sol.get("motivo_rechazo") or sol.get("comentarios") or "",
+            })
+        st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch")
 
 
 def render_administracion() -> None:
@@ -159,165 +468,197 @@ def render_administracion() -> None:
                             st.rerun()
 
     with tab_apoderados:
-        st.subheader("Invitaciones a Apoderados")
-        st.write("Genera enlaces de acceso únicos y envíalos por WhatsApp.")
-        
-        apoderados = obtener_apoderados_con_estado()
-        
-        if not apoderados:
-            st.info("No hay apoderados registrados. Asegúrate de registrar jugadores primero.")
+        n_pend_sol = contar_solicitudes_pendientes() if inscripciones_habilitadas() else 0
+        lbl_sol = f"Solicitudes de Inscripción ({n_pend_sol})" if n_pend_sol > 0 else "Solicitudes de Inscripción"
+        sub_apo = st.segmented_control(
+            "Sección Portal Apoderado",
+            options=["solicitudes", "invitaciones"],
+            format_func=lambda v: lbl_sol if v == "solicitudes" else "Invitaciones Directas",
+            default="solicitudes" if n_pend_sol > 0 else "invitaciones",
+            required=True,
+            label_visibility="collapsed",
+            key="admin_apo_subvista",
+        )
+
+        if sub_apo == "solicitudes":
+            _render_solicitudes_inscripcion(obtener_categorias())
         else:
-            # Diccionarios de formato
-            iconos = {"activa": "[Activa]", "pendiente": "[Pendiente]", "expirada": "[Expirada]", "sin_cuenta": "[Sin Cuenta]"}
-            textos = {"activa": "", "pendiente": "", "expirada": "", "sin_cuenta": ""}
-            
-            c_inv, c_lista_apo = st.columns([1, 1.5])
-            
-            with c_inv:
-                with st.form("form_invitar_apoderado"):
-                    st.markdown("#### Enviar Invitación")
-                    
+            st.subheader("Invitaciones a Apoderados")
+            st.write("Genera enlaces de acceso únicos (válidos por 7 días), cópialos en un clic o envíalos por WhatsApp.")
+
+            apoderados_todos = obtener_apoderados_con_estado()
+            apoderados = [a for a in apoderados_todos if "BORRADO" not in str(a.get("rut") or "")]
+
+            if not apoderados:
+                st.info("No hay apoderados registrados. Asegúrate de registrar jugadores primero.")
+            else:
+                iconos = {"activa": "[Activa]", "pendiente": "[Pendiente]", "expirada": "[Expirada]", "sin_cuenta": "[Sin Cuenta]"}
+                textos = {"activa": "", "pendiente": "", "expirada": "", "sin_cuenta": ""}
+
+                if "_plantilla_wsp_cache" not in st.session_state:
+                    st.session_state["_plantilla_wsp_cache"] = obtener_plantilla_wsp_db() or _PLANTILLA_WSP_DEFAULT
+
+                c_inv, c_lista_apo = st.columns([1, 1.5])
+
+                with c_inv:
                     def format_apo(a_id):
                         a = next((x for x in apoderados if x["id"] == a_id), None)
-                        if not a: return a_id
+                        if not a:
+                            return a_id
                         return f"{iconos.get(a.get('estado_cuenta', 'sin_cuenta'), '')} {a.get('nombre', 'Sin Nombre')} ({a.get('rut', 'Sin RUT')})"
-                        
-                    apo_sel_id = st.selectbox("Seleccionar Apoderado *", [a["id"] for a in apoderados], format_func=format_apo)
-                    
-                    st.info("Al enviar la invitación, se generará un enlace único válido por 7 días y se abrirá WhatsApp con un mensaje pre-escrito.")
-                    
-                    with st.expander(":material/edit: Personalizar mensaje de WhatsApp", expanded=False):
-                        st.caption("Variables disponibles: {nombre_apoderado}, {nombre_jugador}, {link_registro}")
-                        
-                        import os, json
-                        MSG_CONFIG_FILE = "config/config_wsp.json"
-                        
-                        def get_msg_default():
-                            if os.path.exists(MSG_CONFIG_FILE):
-                                try:
-                                    with open(MSG_CONFIG_FILE, "r", encoding="utf-8") as f:
-                                        return json.load(f).get("mensaje", "")
-                                except:
-                                    pass
-                            return (
-                                "Hola {nombre_apoderado}, te invitamos al *Portal Academia La Serena*.\n\n"
-                                "Desde aquí podrás ver los pagos y asistencia de *{nombre_jugador}*.\n\n"
-                                " Accede aquí:\n{link_registro}\n\n"
-                                "¡Te esperamos!"
-                            )
-                            
-                        _msg_invitacion_default = get_msg_default()
-                        
-                        plantilla_invitacion = st.text_area(
-                            "Mensaje", 
-                            value=_msg_invitacion_default, 
-                            height=180,
-                            label_visibility="collapsed"
+
+                    with st.container(border=True):
+                        st.markdown("#### Generar Invitación")
+
+                        apo_sel_id = st.selectbox(
+                            "Seleccionar Apoderado *",
+                            [a["id"] for a in apoderados],
+                            format_func=format_apo,
+                            key="inv_apo_sel",
                         )
-                        
-                        btn_guardar_plantilla = st.form_submit_button("Guardar como plantilla predeterminada")
-                        if btn_guardar_plantilla:
-                            try:
-                                with open(MSG_CONFIG_FILE, "w", encoding="utf-8") as f:
-                                    json.dump({"mensaje": plantilla_invitacion}, f, ensure_ascii=False)
-                                st.success("Plantilla guardada correctamente. Se usará por defecto.")
-                            except Exception as e:
-                                logger = __import__("logging").getLogger(__name__); logger.error(f"Error al guardar plantilla: {e}"); st.error("No se pudo guardar la plantilla. Verifica los permisos del archivo local.")
-                    
-                    enviado_wsp = st.form_submit_button(":material/send_to_mobile: Enviar por WhatsApp", type="primary", use_container_width=True)
-                    
-                    if enviado_wsp and apo_sel_id:
-                        apo_data = next((x for x in apoderados if x["id"] == apo_sel_id), None)
-                        if apo_data:
-                            if apo_data.get("estado_cuenta") == "activa":
-                                st.warning(f"{apo_data.get('nombre', 'Sin Nombre')} ya tiene una cuenta activa.")
+
+                        apo_preview = next((x for x in apoderados if x["id"] == apo_sel_id), None)
+                        if apo_preview:
+                            jugs_prev = apo_preview.get("jugadores_activos") or []
+                            if jugs_prev:
+                                st.caption(f"Jugador(es) activo(s): **{', '.join(jugs_prev)}**")
                             else:
-                                if not apo_data.get("telefono"):
-                                    st.error("El apoderado no tiene un teléfono registrado. Actualiza sus datos primero.")
+                                st.caption("Sin jugadores activos asociados actualmente.")
+
+                        with st.expander(":material/edit: Personalizar mensaje de WhatsApp", expanded=False):
+                            st.caption("Variables disponibles: `{nombre_apoderado}`, `{nombre_jugador}`, `{link_registro}`")
+                            plantilla_invitacion = st.text_area(
+                                "Mensaje",
+                                value=st.session_state["_plantilla_wsp_cache"],
+                                height=165,
+                                label_visibility="collapsed",
+                                key="txt_plantilla_wsp",
+                            )
+                            if st.button("Guardar plantilla predeterminada", type="secondary", width="stretch", key="btn_save_plantilla_wsp"):
+                                err_pl = guardar_plantilla_wsp_db(plantilla_invitacion)
+                                if err_pl:
+                                    st.error(f"No se pudo guardar la plantilla: {err_pl}")
                                 else:
-                                    with st.spinner("Generando enlace..."):
+                                    st.session_state["_plantilla_wsp_cache"] = plantilla_invitacion
+                                    st.success("Plantilla guardada en la nube como predeterminada.")
+
+                        if st.button(":material/link: Generar enlace de invitación", type="primary", width="stretch", key="btn_generar_inv_apo"):
+                            apo_data = next((x for x in apoderados if x["id"] == apo_sel_id), None)
+                            if apo_data:
+                                if apo_data.get("estado_cuenta") == "activa":
+                                    st.warning(f"{apo_data.get('nombre', 'Sin Nombre')} ya tiene una cuenta activa.")
+                                else:
+                                    with st.spinner("Generando enlace seguro..."):
                                         token = generar_token_registro(apo_sel_id)
-                                        if token:
-                                            # TODO: URL dinámica en prod
-                                            # st_app_url = st.secrets.get("APP_URL", "http://localhost:8501")
-                                            # Intentar obtener la URL de producción de los secretos. 
-                                            # Si no existe, usa localhost por defecto.
-                                            app_url = st.secrets.get("APP_URL", "http://localhost:8501")
-                                            
-                                            url_wsp = construir_link_wsp(
-                                                telefono=apo_data.get("telefono", ""),
+                                    if token:
+                                        app_url = _resolver_app_url()
+                                        link_directo = construir_link_invitacion(token, app_url)
+                                        nombre_apo = apo_data.get("nombre", "Sin Nombre")
+                                        nombre_jug = _formatear_nombres_jugadores(apo_data.get("jugadores_activos") or [])
+                                        tel_apo = (apo_data.get("telefono") or "").strip()
+                                        plantilla_actual = st.session_state.get("txt_plantilla_wsp") or st.session_state["_plantilla_wsp_cache"]
+                                        url_wsp = (
+                                            construir_link_wsp(
+                                                telefono=tel_apo,
                                                 token=token,
-                                                nombre_apoderado=apo_data.get("nombre", "Sin Nombre"),
-                                                nombre_jugador="tu hijo/a", # Simplified for now, or we fetch it
+                                                nombre_apoderado=nombre_apo,
+                                                nombre_jugador=nombre_jug,
                                                 app_url=app_url,
-                                                plantilla_msj=plantilla_invitacion
+                                                plantilla_msj=plantilla_actual,
                                             )
-                                            
-                                            st.session_state.msg_admin = f"Invitación generada para {apo_data.get('nombre', 'Sin Nombre')}."
-                                            
-                                            # Mostrar el link como HTML para que al hacer clic se abra
-                                            st.markdown(
-                                                f'<a href="{url_wsp}" target="_blank" style="display: block; text-align: center; background-color: #25D366; color: white; padding: 10px; border-radius: 5px; text-decoration: none; font-weight: bold; margin-top: 10px;">Haz clic aquí para abrir WhatsApp</a>',
-                                                unsafe_allow_html=True
-                                            )
-                                            
-                                            obtener_apoderados_con_estado.clear()
-                                            
-                                        else:
-                                            st.error("Error al generar el token de invitación.")
-                                            
-                with st.form("form_reset_clave_apo"):
-                    st.markdown("#### :material/lock_reset: Restablecer Clave")
-                    st.info("Si un apoderado olvidó su clave, puedes forzar una nueva clave aquí.")
-                    apo_reset_id = st.selectbox("Apoderado", [a["id"] for a in apoderados], format_func=format_apo, key="reset_apo_sel")
-                    nueva_clave = st.text_input("Nueva Contraseña", type="password")
-                    btn_reset = st.form_submit_button("Restablecer", type="primary", use_container_width=True)
-                    
-                    if btn_reset and apo_reset_id and nueva_clave:
-                        apo_data = next((x for x in apoderados if x["id"] == apo_reset_id), None)
-                        if apo_data and apo_data.get("estado_cuenta") != "activa":
-                            st.error("El apoderado no tiene una cuenta activa.")
-                        elif len(nueva_clave) < 6:
-                            st.warning("La contraseña debe tener al menos 6 caracteres.")
+                                            if tel_apo
+                                            else ""
+                                        )
+                                        st.session_state["invitacion_generada"] = {
+                                            "apoderado_id": apo_sel_id,
+                                            "nombre": nombre_apo,
+                                            "jugador": nombre_jug,
+                                            "link": link_directo,
+                                            "url_wsp": url_wsp,
+                                            "sin_jugadores": not bool(apo_data.get("jugadores_activos")),
+                                        }
+                                        st.rerun()
+                                    else:
+                                        st.error("No se pudo generar el enlace de invitación. Verifica que no tenga ya una cuenta activa.")
+
+                        inv_actual = st.session_state.get("invitacion_generada")
+                        if inv_actual:
+                            st.markdown("---")
+                            st.success(
+                                f"Enlace listo para **{inv_actual['nombre']}** (válido por 7 días, un solo uso).",
+                                icon=":material/check_circle:",
+                            )
+                            if inv_actual.get("sin_jugadores"):
+                                st.warning(
+                                    "Este apoderado no tiene jugadores activos actualmente: podrá crear su cuenta, pero necesitará un jugador activo para entrar al portal.",
+                                    icon=":material/warning:",
+                                )
+                            boton_copiar_link(inv_actual["link"], etiqueta="Copiar link", key=f"copy_inv_{inv_actual['apoderado_id']}")
+                            if inv_actual.get("url_wsp"):
+                                wsp_safe = html_escape(inv_actual["url_wsp"], quote=True)
+                                st.markdown(
+                                    f'<a href="{wsp_safe}" target="_blank" rel="noopener noreferrer" '
+                                    'style="display:block;text-align:center;background:#16A34A;color:#FFFFFF;'
+                                    'padding:10px 14px;border-radius:10px;text-decoration:none;font-weight:700;'
+                                    'font-size:13.5px;margin-top:8px;">'
+                                    'Abrir WhatsApp con mensaje listo</a>',
+                                    unsafe_allow_html=True,
+                                )
+                            else:
+                                st.caption("Este apoderado no tiene teléfono registrado: puedes copiar y enviar el enlace manualmente.")
+
+                    with st.form("form_reset_clave_apo"):
+                        st.markdown("#### :material/lock_reset: Restablecer Clave")
+                        st.info("Si un apoderado olvidó su clave, puedes forzar una nueva clave aquí.")
+                        apo_reset_id = st.selectbox("Apoderado", [a["id"] for a in apoderados], format_func=format_apo, key="reset_apo_sel")
+                        nueva_clave = st.text_input("Nueva Contraseña", type="password", placeholder="Mínimo 8 caracteres")
+                        btn_reset = st.form_submit_button("Restablecer", type="primary", width="stretch")
+
+                        if btn_reset and apo_reset_id and nueva_clave:
+                            apo_data = next((x for x in apoderados if x["id"] == apo_reset_id), None)
+                            if apo_data and apo_data.get("estado_cuenta") != "activa":
+                                st.error("El apoderado no tiene una cuenta activa.")
+                            elif len(nueva_clave) < 8:
+                                st.warning("La contraseña debe tener al menos 8 caracteres.")
+                            else:
+                                from backend.database import restablecer_contrasena_admin
+                                with st.spinner("Restableciendo..."):
+                                    if restablecer_contrasena_admin(apo_reset_id, nueva_clave):
+                                        st.success(f"¡Clave restablecida con éxito para {apo_data['nombre']}!")
+                                    else:
+                                        st.error("Hubo un problema al restablecer la clave.")
+
+                with c_lista_apo:
+                    with st.container(border=True):
+                        st.markdown("#### Estado de Cuentas")
+
+                        filtro_estado = st.selectbox(
+                            "Filtrar por estado",
+                            ["Todas", "Activa", "Pendiente", "Expirada", "Sin Cuenta"],
+                            index=1,  # Por defecto muestra Activa
+                            key="filtro_estado_apo",
+                        )
+
+                        df_apo = pd.DataFrame(apoderados)
+                        if not df_apo.empty:
+                            if "estado_cuenta" not in df_apo.columns:
+                                df_apo["estado_cuenta"] = "sin_cuenta"
+                            df_apo["estado_cuenta"] = df_apo["estado_cuenta"].fillna("sin_cuenta")
+                            if filtro_estado != "Todas":
+                                estado_map = {"Activa": "activa", "Pendiente": "pendiente", "Expirada": "expirada", "Sin Cuenta": "sin_cuenta"}
+                                df_apo = df_apo[df_apo["estado_cuenta"] == estado_map[filtro_estado]]
+
+                            if df_apo.empty:
+                                st.info(f"No hay apoderados en estado: {filtro_estado}")
+                            else:
+                                df_apo["Estado"] = df_apo["estado_cuenta"].map(lambda x: f"{iconos.get(x, '')} {textos.get(x, x)}")
+                                for col in ["nombre", "telefono", "rut"]:
+                                    if col not in df_apo.columns:
+                                        df_apo[col] = ""
+                                df_apo = df_apo.rename(columns={"nombre": "Nombre", "telefono": "Teléfono", "rut": "RUT"})
+                                st.dataframe(df_apo[["Nombre", "RUT", "Teléfono", "Estado"]], hide_index=True, width="stretch")
                         else:
-                            from backend.database import restablecer_contrasena_admin
-                            with st.spinner("Restableciendo..."):
-                                if restablecer_contrasena_admin(apo_reset_id, nueva_clave):
-                                    st.success(f"¡Clave restablecida con éxito para {apo_data['nombre']}!")
-                                else:
-                                    st.error("Hubo un problema al restablecer la clave.")
-            
-            with c_lista_apo:
-                with st.container(border=True):
-                    st.markdown("#### Estado de Cuentas")
-                    
-                    filtro_estado = st.selectbox(
-                        "Filtrar por estado", 
-                        ["Todas", "Activa", "Pendiente", "Expirada", "Sin Cuenta"],
-                        index=1, # Por defecto muestra Activa
-                        key="filtro_estado_apo"
-                    )
-                    
-                    df_apo = pd.DataFrame(apoderados)
-                    if not df_apo.empty:
-                        if "estado_cuenta" not in df_apo.columns:
-                            df_apo["estado_cuenta"] = "sin_cuenta"
-                        df_apo["estado_cuenta"] = df_apo["estado_cuenta"].fillna("sin_cuenta")
-                        if filtro_estado != "Todas":
-                            estado_map = {"Activa": "activa", "Pendiente": "pendiente", "Expirada": "expirada", "Sin Cuenta": "sin_cuenta"}
-                            df_apo = df_apo[df_apo["estado_cuenta"] == estado_map[filtro_estado]]
-                        
-                        if df_apo.empty:
-                            st.info(f"No hay apoderados en estado: {filtro_estado}")
-                        else:
-                            df_apo["Estado"] = df_apo["estado_cuenta"].map(lambda x: f"{iconos.get(x, '')} {textos.get(x, x)}")
-                            for col in ["nombre", "telefono", "rut"]:
-                                if col not in df_apo.columns:
-                                    df_apo[col] = ""
-                            df_apo = df_apo.rename(columns={"nombre": "Nombre", "telefono": "Teléfono", "rut": "RUT"})
-                            st.dataframe(df_apo[["Nombre", "RUT", "Teléfono", "Estado"]], hide_index=True, use_container_width=True)
-                    else:
-                        st.info("No hay apoderados registrados.")
+                            st.info("No hay apoderados registrados.")
 
         with tab_legal:
             st.subheader(":material/gavel: Cumplimiento Legal (Ley 19.628)")
