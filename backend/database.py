@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from typing import Optional
 import logging
+import uuid
 
 import streamlit as st
 from supabase import create_client, Client
@@ -29,7 +30,7 @@ def user_cached(ttl=60):
                 user_id = st.session_state.user.get("id", "anon")
             return _cached_func(user_id, *args, **kwargs)
             
-        _caller.clear = _cached_func.clear
+        setattr(_caller, "clear", _cached_func.clear)
         return _caller
     return decorator
 
@@ -249,7 +250,7 @@ def obtener_categorias() -> list:
         st.error("No se pudieron cargar las categorías. Intenta recargar la página.")
         return []
 
-def crear_categoria(nombre: str, profesor_id: str = None) -> bool:
+def crear_categoria(nombre: str, profesor_id: Optional[str] = None) -> bool:
     nombre = nombre.strip()
     if not nombre:
         st.error("El nombre de la categoría no puede estar vacío.", icon=":material/warning:")
@@ -286,7 +287,7 @@ def eliminar_categoria(id: str) -> bool:
         st.error("No se pudo eliminar la categoría. Intenta de nuevo.")
         return False
 
-def actualizar_profesor_categoria(id: str, profesor_id: str = None) -> bool:
+def actualizar_profesor_categoria(id: str, profesor_id: Optional[str] = None) -> bool:
     try:
         res = get_supabase().table("dim_categoria").update({"profesor_id": profesor_id}).eq("id", id).execute()
         if not res.data:
@@ -1558,12 +1559,12 @@ def obtener_comprobantes_apoderado(apoderado_id: str) -> list:
         return []
 
 
-def subir_comprobante_imagen(archivo_bytes: bytes, nombre_archivo: str, apoderado_id: str) -> Optional[str]:
-    """Sube la imagen del comprobante a Supabase Storage y retorna la URL pública firmada."""
+def subir_comprobante_imagen(archivo_bytes: bytes, nombre_archivo: str, apoderado_id: str) -> tuple[Optional[str], Optional[str]]:
+    """Sube la imagen del comprobante a Supabase Storage y retorna la URL pública firmada y la ruta."""
     try:
         import mimetypes
         ext = nombre_archivo.rsplit(".", 1)[-1].lower() if "." in nombre_archivo else "jpg"
-        path = f"{apoderado_id}/{_uuid.uuid4()}.{ext}"
+        path = f"{apoderado_id}/{uuid.uuid4()}.{ext}"
         content_type = mimetypes.guess_type(nombre_archivo)[0] or "image/jpeg"
         get_supabase().storage.from_("comprobantes").upload(
             path=path,
