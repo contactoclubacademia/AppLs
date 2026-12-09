@@ -178,7 +178,8 @@ def _proteger_hoja_datos(ws, n_in: int, r_fin: int = MAX_FILAS + 1) -> None:
     """Desbloquea solo las columnas de entrada (A..n_in, filas 2..r_fin) y protege el resto.
 
     Impide modificar encabezados, fórmulas autocompletadas y la columna resultado_validacion,
-    manteniendo activos los filtros y el ajuste de ancho de columnas.
+    manteniendo activos los filtros, el ajuste de columnas y la selección libre de celdas.
+    Nota OOXML: en SheetProtection, False ('0') significa acción PERMITIDA y True ('1') BLOQUEADA.
     """
     for r in range(2, r_fin + 1):
         for col in range(1, n_in + 1):
@@ -188,18 +189,22 @@ def _proteger_hoja_datos(ws, n_in: int, r_fin: int = MAX_FILAS + 1) -> None:
     ws.protection.sort = False
     ws.protection.formatColumns = False
     ws.protection.formatRows = False
-    ws.protection.selectLockedCells = True
-    ws.protection.selectUnlockedCells = True
+    ws.protection.selectLockedCells = False
+    ws.protection.selectUnlockedCells = False
+    if ws.sheet_view.selection:
+        ws.sheet_view.selection[0].activeCell = "A2"
+        ws.sheet_view.selection[0].sqref = "A2"
 
 
 def _proteger_hoja_solo_lectura(ws) -> None:
-    """Protege hojas informativas (Instrucciones / Catalogos) contra ediciones accidentales."""
+    """Protege hojas informativas (Instrucciones / Catalogos) contra ediciones accidentales,
+    permitiendo seleccionar y copiar contenido (por ejemplo RUTs desde Catalogos)."""
     ws.protection.sheet = True
     ws.protection.autoFilter = False
     ws.protection.formatColumns = False
     ws.protection.formatRows = False
-    ws.protection.selectLockedCells = True
-    ws.protection.selectUnlockedCells = True
+    ws.protection.selectLockedCells = False
+    ws.protection.selectUnlockedCells = False
 
 
 def _aplicar_formato_condicional_validacion(
