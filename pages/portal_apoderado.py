@@ -481,7 +481,7 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
     st.markdown("---")
 
     # ---------- Formulario de subida de comprobante ----------
-    _render_form_comprobante(apoderado_id, jugador)
+    _render_form_comprobante(apoderado_id, jugador, cargo_matricula=cargo_matricula)
 
     # ---------- Comprobantes enviados e historial de pagos ----------
     # La matricula usa el periodo "No aplica" (año 1900), asi que para agrupar y
@@ -609,7 +609,7 @@ def _render_matricula_uniforme(jugador: dict, cargo_matricula) -> None:
                 )
 
 
-def _render_form_comprobante(apoderado_id: str, jugador: dict) -> None:
+def _render_form_comprobante(apoderado_id: str, jugador: dict, cargo_matricula=None) -> None:
     """Formulario para subir un comprobante con OCR."""
     with st.container(border=True):
         st.subheader(":material/upload_file: Subir comprobante de pago")
@@ -675,19 +675,30 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict) -> None:
             else:
                 st.info("No se pudieron extraer datos automáticamente. Completa los campos manualmente.", icon=":material/info:")
 
-        concepto_comp = st.radio(
-            "¿Qué estás pagando? *",
-            [CONCEPTO_MENSUALIDAD, CONCEPTO_MATRICULA],
-            format_func=lambda c: "Mensualidad" if c == CONCEPTO_MENSUALIDAD else "Matrícula",
-            horizontal=True,
-            key="comp_concepto",
-        )
+        mat_ya_pagada = bool(cargo_matricula is not None and cargo_matricula.get("estado") == "pagado")
+        if mat_ya_pagada:
+            concepto_comp = CONCEPTO_MENSUALIDAD
+            st.caption("La matrícula de este alumno ya está pagada; este comprobante corresponde a una mensualidad.")
+        else:
+            concepto_comp = st.radio(
+                "¿Qué estás pagando? *",
+                [CONCEPTO_MENSUALIDAD, CONCEPTO_MATRICULA],
+                format_func=lambda c: "Mensualidad" if c == CONCEPTO_MENSUALIDAD else "Matrícula",
+                horizontal=True,
+                key="comp_concepto",
+            )
 
         if concepto_comp == CONCEPTO_MATRICULA:
             # La matricula es un pago unico y no corresponde a ningun mes. Se
             # guarda el periodo actual solo porque la tabla lo exige; quien
             # distingue el cobro es el concepto.
-            st.caption("La matrícula es un pago único, no corresponde a un mes.")
+            if cargo_matricula is not None and float(cargo_matricula.get("saldo") or 0) > 0:
+                st.info(
+                    f"La matrícula es un pago único. Saldo pendiente actual: **${clp(float(cargo_matricula['saldo']))}**.",
+                    icon=":material/payments:",
+                )
+            else:
+                st.caption("La matrícula es un pago único, no corresponde a un mes.")
             mes_sel = MESES[mes_actual - 1]
             anio_sel = anio_actual
         else:

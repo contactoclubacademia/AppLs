@@ -337,10 +337,92 @@ def anular_entrega_uniforme(jugador_id: str) -> bool:
         return False
 
 
+def anular_cargo_matricula(cargo_id: str, motivo: str) -> bool:
+    """Anula o exonera un cargo de matrícula (ej. beca o retiro) dejando motivo registrado."""
+    try:
+        motivo_limpio = (motivo or "").strip()
+        if not motivo_limpio:
+            st.warning("Ingresa un motivo para exonerar o anular la matrícula.")
+            return False
+        res = (
+            _get_admin_client()
+            .table("fact_cargos")
+            .update({"anulado": True, "motivo_anulacion": motivo_limpio})
+            .eq("id", cargo_id)
+            .eq("concepto_id", CONCEPTO_MATRICULA)
+            .execute()
+        )
+        if not res.data:
+            return False
+        limpiar_cache_cobros()
+        return True
+    except Exception as e:
+        logger.error(f"Error al anular cargo de matrícula {cargo_id}: {e}")
+        st.error("No se pudo anular el cargo de matrícula.")
+        return False
+
+
+def reactivar_cargo_matricula(cargo_id: str) -> bool:
+    """Reactiva un cargo de matrícula que había sido anulado por error."""
+    try:
+        res = (
+            _get_admin_client()
+            .table("fact_cargos")
+            .update({"anulado": False, "motivo_anulacion": None})
+            .eq("id", cargo_id)
+            .eq("concepto_id", CONCEPTO_MATRICULA)
+            .execute()
+        )
+        if not res.data:
+            return False
+        limpiar_cache_cobros()
+        return True
+    except Exception as e:
+        logger.error(f"Error al reactivar cargo de matrícula {cargo_id}: {e}")
+        st.error("No se pudo reactivar el cargo de matrícula.")
+        return False
+
+
+@user_cached(ttl=60)
+def obtener_matriculas_anuladas() -> list:
+    """Lista los cargos de matrícula anulados/exonerados con datos del jugador."""
+    try:
+        res = (
+            get_supabase()
+            .table("fact_cargos")
+            .select(
+                "id, jugador_id, monto, motivo_anulacion, "
+                "dim_jugador(nombre, rut, estado, dim_categoria(nombre))"
+            )
+            .eq("concepto_id", CONCEPTO_MATRICULA)
+            .eq("anulado", True)
+            .execute()
+        )
+        salida = []
+        for r in (res.data or []):
+            jug = r.get("dim_jugador") or {}
+            cat = jug.get("dim_categoria") or {}
+            salida.append({
+                "cargo_id": r["id"],
+                "jugador_id": r["jugador_id"],
+                "jugador_nombre": jug.get("nombre", "Desconocido"),
+                "jugador_rut": jug.get("rut", ""),
+                "jugador_estado": jug.get("estado", ""),
+                "categoria": cat.get("nombre", "Sin Categoría"),
+                "monto": float(r.get("monto") or 0),
+                "motivo": r.get("motivo_anulacion") or "",
+            })
+        return sorted(salida, key=lambda x: x["jugador_nombre"].lower())
+    except Exception as e:
+        logger.error(f"Error al obtener matrículas anuladas: {e}")
+        return []
+
+
 def limpiar_cache_cobros() -> None:
     """Invalida los cachés de esta capa tras registrar un pago o un cargo."""
     for f in (obtener_conceptos, obtener_estado_cobros,
-              obtener_cargos_jugador, obtener_entregas_uniforme):
+              obtener_cargos_jugador, obtener_entregas_uniforme,
+              obtener_matriculas_anuladas):
         try:
             f.clear()
         except Exception:

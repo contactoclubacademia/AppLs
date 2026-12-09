@@ -22,11 +22,86 @@ from backend.database import (obtener_jugadores, obtener_categorias,
                       aprobar_comprobante, rechazar_comprobante)
 from backend.cobros import (CONCEPTO_MATRICULA, CONCEPTO_MENSUALIDAD,
                             PERIODO_NO_APLICA, actualizar_monto_concepto,
-                            anular_entrega_uniforme, generar_cargos_mes,
-                            monto_por_defecto, obtener_cargos_jugador,
-                            obtener_conceptos, obtener_entregas_uniforme,
-                            obtener_estado_cobros, periodo_de,
+                            anular_cargo_matricula, anular_entrega_uniforme,
+                            generar_cargos_mes, monto_por_defecto,
+                            obtener_cargos_jugador, obtener_conceptos,
+                            obtener_entregas_uniforme, obtener_estado_cobros,
+                            obtener_matriculas_anuladas, periodo_de,
+                            reactivar_cargo_matricula,
                             registrar_entrega_uniforme)
+
+
+def _ir_pag_pagos(state_key: str, nueva_pag: int) -> None:
+    st.session_state[state_key] = nueva_pag
+
+
+def _render_paginacion_pagos(
+    items: list,
+    por_pagina: int,
+    key_prefix: str,
+    contexto: str,
+) -> tuple[list, int, int, int, int]:
+    """Recorta una lista a la página activa y retorna (slice, pag, total_pags, ini, fin)."""
+    ctx_key = f"{key_prefix}_ctx"
+    pag_key = f"{key_prefix}_pag"
+    if st.session_state.get(ctx_key) != contexto:
+        st.session_state[ctx_key] = contexto
+        st.session_state[pag_key] = 1
+
+    total = len(items)
+    total_pags = max(1, (total + por_pagina - 1) // por_pagina)
+    pag = max(1, min(int(st.session_state.get(pag_key, 1)), total_pags))
+    st.session_state[pag_key] = pag
+
+    ini = (pag - 1) * por_pagina
+    fin = min(ini + por_pagina, total)
+    return items[ini:fin], pag, total_pags, ini, fin
+
+
+def _render_barra_paginacion(
+    key_prefix: str,
+    pag: int,
+    total_pags: int,
+    ini: int,
+    fin: int,
+    total: int,
+) -> None:
+    """Dibuja barra compacta Anterior / Página X de Y / Siguiente."""
+    if total <= 0:
+        return
+    pag_key = f"{key_prefix}_pag"
+    c1, c2, c3 = st.columns([1, 1.5, 1], vertical_alignment="center")
+    with c1:
+        st.button(
+            "Anterior",
+            icon=":material/chevron_left:",
+            type="secondary",
+            width="stretch",
+            disabled=pag <= 1,
+            key=f"{key_prefix}_prev",
+            on_click=_ir_pag_pagos,
+            args=(pag_key, pag - 1),
+        )
+    with c2:
+        st.markdown(
+            f"<div style='text-align:center;line-height:1.25;'>"
+            f"<strong style='font-size:13px;color:#111827;'>Página {pag} de {total_pags}</strong><br>"
+            f"<span style='font-size:11.5px;color:#6B7280;'>Mostrando {ini + 1}–{fin} de {total}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    with c3:
+        st.button(
+            "Siguiente",
+            icon=":material/chevron_right:",
+            icon_position="right",
+            type="secondary",
+            width="stretch",
+            disabled=pag >= total_pags,
+            key=f"{key_prefix}_next",
+            on_click=_ir_pag_pagos,
+            args=(pag_key, pag + 1),
+        )
 
 def render_pagos() -> None:
     """Modulo: registro y visualizacion de pagos de mensualidades (solo Administrador)."""
@@ -139,39 +214,64 @@ def render_pagos() -> None:
                         )
                         if cargo:
                             monto_a_pagar = int(float(cargo["monto"]))
-                            ya_pagado = float(cargo["pagado"])
+                            ya_pagado = int(float(cargo["pagado"]))
+                            saldo_previo = max(0, monto_a_pagar - ya_pagado)
                             if cargo["estado"] == "pagado":
-                                st.success(f"Este cobro ya está saldado (${clp(ya_pagado)}).", icon=":material/check_circle:")
+                                st.success(f"Este cobro ya está saldado (${clp(ya_pagado)} de ${clp(monto_a_pagar)}).", icon=":material/check_circle:")
                             elif ya_pagado > 0:
-                                st.info(f"Abonado hasta ahora: ${clp(ya_pagado)} de ${clp(monto_a_pagar)}", icon=":material/info:")
-                            st.markdown(f"**Monto del cargo:** ${clp(monto_a_pagar)}")
+                                st.info(
+                                    f"Abonado hasta ahora: **${clp(ya_pagado)}** de **${clp(monto_a_pagar)}** · Saldo pendiente: **${clp(saldo_previo)}**",
+                                    icon=":material/info:",
+                                )
+                            else:
+                                st.markdown(f"**Monto del cargo:** ${clp(monto_a_pagar)}")
                         else:
                             monto_a_pagar = int(monto_por_defecto(concepto_sel))
+                            ya_pagado = 0
+                            saldo_previo = monto_a_pagar
                             st.warning(
                                 f"No hay cargo emitido para este concepto y periodo. "
                                 f"Se usará el precio vigente (${clp(monto_a_pagar)}).",
                                 icon=":material/warning:",
                             )
+                        ya_saldado = bool(cargo and cargo["estado"] == "pagado")
                         monto = st.number_input(
                             "Monto pagado ($) *",
-                            min_value=0, value=0, step=5000, key=f"pago_pagado_{fk}"
+                            min_value=0,
+                            value=0 if ya_saldado else saldo_previo,
+                            step=1000,
+                            key=f"pago_pagado_{fk}_{jugador_sel['id']}_{concepto_sel}_{periodo_sel}",
                         )
                     with col_m2:
                         fecha_pago = st.date_input("Fecha de pago *", value=date.today(), key=f"pago_fecha_{fk}")
                         metodos_pago = ["Efectivo", "Transferencia", "Otro"]
                         metodo_pago = st.selectbox("Método de pago *", metodos_pago, key=f"pago_metodo_{fk}")
 
-                    saldo = int(monto_a_pagar) - int(monto)
-                    if monto == 0:
-                        st.warning(f"Aún no se ingresa el monto pagado. Pendiente: ${clp(int(monto_a_pagar))}", icon=":material/info:")
-                    elif saldo > 0:
-                        st.error(f"Debe: ${clp(saldo)} (pago incompleto)", icon=":material/error:")
-                    elif saldo == 0:
-                        st.success("Pago completo. No debe nada.", icon=":material/check_circle:")
+                    saldo = saldo_previo - int(monto)
+                    if ya_saldado:
+                        st.info("Este cobro ya figura pagado completo.", icon=":material/verified:")
+                        confirmar_extra = st.checkbox(
+                            "Confirmar registro de un pago adicional sobre este cobro ya saldado",
+                            key=f"pago_extra_ok_{fk}_{jugador_sel['id']}_{concepto_sel}_{periodo_sel}",
+                        )
                     else:
-                        st.info(f"Pagó ${clp(-saldo)} de más respecto al monto a pagar.", icon=":material/info:")
+                        confirmar_extra = True
+                        if monto == 0:
+                            st.warning(f"Aún no se ingresa el monto pagado. Saldo pendiente: ${clp(saldo_previo)}", icon=":material/info:")
+                        elif saldo > 0:
+                            st.warning(f"Quedará un saldo pendiente de **${clp(saldo)}** (abono parcial).", icon=":material/payments:")
+                        elif saldo == 0:
+                            st.success("Con este pago el cobro queda 100% saldado.", icon=":material/check_circle:")
+                        else:
+                            st.info(f"Supera el saldo pendiente en ${clp(-saldo)}.", icon=":material/info:")
 
-                    guardar_btn = st.button("REGISTRAR PAGO", width="stretch", type="primary", disabled=monto <= 0, key=f"pago_btn_{fk}")
+                    guardar_btn = st.button(
+                        "REGISTRAR PAGO",
+                        width="stretch",
+                        type="primary",
+                        disabled=(monto <= 0) or (ya_saldado and not confirmar_extra),
+                        key=f"pago_btn_{fk}",
+                    )
 
                     if guardar_btn:
                         pago_dict = {
@@ -184,7 +284,7 @@ def render_pagos() -> None:
                             "fecha_pago": fecha_pago.strftime("%Y-%m-%d")
                         }
                         if guardar_pago(pago_dict):
-                            estado = "completo" if saldo <= 0 else f"incompleto (debe ${clp(saldo)})"
+                            estado = "completo" if saldo <= 0 else f"abono parcial (resta ${clp(saldo)})"
                             concepto_txt = "Matrícula" if es_matricula else f"la mensualidad de {mes_sel}"
                             st.session_state.msg_pago_exito = f"Pago de ${clp(monto)} por {concepto_txt} para el jugador {jugador_sel['nombre']} registrado correctamente ({estado})."
                             st.session_state.pago_form_key += 1
@@ -199,8 +299,8 @@ def render_pagos() -> None:
         st.subheader(":material/history: Historial completo de pagos")
         
         with st.container(border=True):
-            st.subheader(":material/filter_list: Filtros de Fecha")
-            col_f1, col_f2 = st.columns(2)
+            st.subheader(":material/filter_list: Filtros de Fecha y Concepto")
+            col_f1, col_f2, col_f3 = st.columns(3)
             with col_f1:
                 mes_actual_idx = datetime.now().month - 1
                 mes_hist = st.selectbox("Mes a visualizar", ["Todos"] + MESES, index=mes_actual_idx + 1, key="mes_hist")
@@ -208,11 +308,17 @@ def render_pagos() -> None:
                 anio_actual = datetime.now().year
                 anios = [str(a) for a in range(2024, anio_actual + 2)]
                 anio_hist = st.selectbox("Año a visualizar", ["Todos"] + anios, index=anios.index(str(anio_actual)) + 1, key="anio_hist")
+            with col_f3:
+                concepto_hist_lbl = st.selectbox("Concepto", ["Todos", "Mensualidad", "Matrícula"], index=0, key="concepto_hist")
 
             mes_q_hist = None if mes_hist == "Todos" else mes_hist
             anio_q_hist = None if anio_hist == "Todos" else anio_hist
-            
-        pagos_lista = obtener_pagos(mes=mes_q_hist, anio=anio_q_hist)
+            concepto_q_hist = (
+                CONCEPTO_MENSUALIDAD if concepto_hist_lbl == "Mensualidad"
+                else (CONCEPTO_MATRICULA if concepto_hist_lbl == "Matrícula" else None)
+            )
+
+        pagos_lista = obtener_pagos(mes=mes_q_hist, anio=anio_q_hist, concepto_id=concepto_q_hist)
         
         if not pagos_lista:
             st.info("Aun no se han registrado pagos en este periodo.")
@@ -252,10 +358,10 @@ def render_pagos() -> None:
                     with st.container(border=True):
                         st.subheader(":material/list: Listado de Pagos")
                         df_pagos = pd.DataFrame(pagos_mostrar)[
-                            ["jugador_nombre", "jugador_rut", "categoria", "mes_correspondiente", "monto", "metodo_pago", "fecha_pago"]
+                            ["jugador_nombre", "jugador_rut", "categoria", "concepto_nombre", "mes_correspondiente", "monto", "metodo_pago", "fecha_pago"]
                         ]
                         df_pagos.columns = [
-                            "Jugador", "RUT", "Categoria", "Mes", "Monto ($)", "Método", "Fecha Pago"
+                            "Jugador", "RUT", "Categoría", "Concepto", "Periodo", "Monto ($)", "Método", "Fecha Pago"
                         ]
 
                         df_pagos["Monto ($)"] = df_pagos["Monto ($)"].apply(lambda x: f"${clp(x)}")
@@ -300,7 +406,7 @@ def render_pagos() -> None:
                 anio_mod = st.selectbox("Año", ["Todos"] + anios, index=anios.index(str(anio_actual)) + 1, key="anio_mod")
 
             # We can re-use the exact same list to avoid double querying the DB if filters match
-            if mes_hist == mes_mod and anio_hist == anio_mod:
+            if mes_hist == mes_mod and anio_hist == anio_mod and concepto_q_hist is None:
                 pagos_lista_mod = pagos_lista
             else:
                 mes_q_mod = None if mes_mod == "Todos" else mes_mod
@@ -310,16 +416,20 @@ def render_pagos() -> None:
         if not pagos_lista_mod:
             st.info("Aun no hay pagos registrados para modificar en este periodo.")
         else:
-            opciones_pagos = {f"{p['jugador_nombre']} - {p['mes_correspondiente']} ({str(p['fecha_pago']).split('T')[0]}) - ${clp(p['monto'])}": p for p in pagos_lista_mod}
+            opciones_pagos = {
+                f"{p['jugador_nombre']} - {p.get('concepto_nombre', 'Pago')} ({p['mes_correspondiente']}) · {str(p['fecha_pago']).split('T')[0]} - ${clp(p['monto'])}": p
+                for p in pagos_lista_mod
+            }
             pago_sel_str = st.selectbox(
                 "Buscar Pago a Modificar", 
                 options=list(opciones_pagos.keys()), 
                 index=None, 
-                placeholder="Escribe el nombre del jugador o el mes..."
+                placeholder="Escribe el nombre del jugador, matrícula o mes..."
             )
             
             if pago_sel_str:
                 p_data = opciones_pagos[pago_sel_str]
+                es_mat_edit = int(p_data.get("concepto_id") or 1) == CONCEPTO_MATRICULA
                 
                 with st.container(border=True):
                     st.write(f"**Modificando pago de:** {p_data['jugador_nombre']} ({p_data['jugador_rut']})")
@@ -327,17 +437,21 @@ def render_pagos() -> None:
                     with st.form(f"form_editar_pago_{p_data['id']}"):
                         col_m1, col_m2 = st.columns(2)
                         with col_m1:
-                            idx_mes = MESES.index(p_data["mes_correspondiente"]) if p_data["mes_correspondiente"] in MESES else 0
-                            nuevo_mes = st.selectbox("Mes Correspondiente *", MESES, index=idx_mes)
+                            if es_mat_edit:
+                                st.info("**Concepto:** Matrícula (pago único — no depende de mes/año).", icon=":material/school:")
+                                nuevo_mes, nuevo_anio = None, None
+                            else:
+                                idx_mes = MESES.index(p_data["mes_correspondiente"]) if p_data["mes_correspondiente"] in MESES else 0
+                                nuevo_mes = st.selectbox("Mes Correspondiente *", MESES, index=idx_mes)
+                                
+                                anio_db = p_data.get("anio_correspondiente")
+                                if not anio_db or int(anio_db) < 2000:
+                                    anio_db = int(str(p_data.get("fecha_pago", datetime.now().strftime("%Y-%m-%d"))).split("-")[0])
+                                
+                                anios = [anio_db - 1, anio_db, anio_db + 1]
+                                nuevo_anio = st.selectbox("Año Correspondiente *", anios, index=1)
                             
-                            anio_db = p_data.get("anio_correspondiente")
-                            if not anio_db:
-                                anio_db = int(str(p_data.get("fecha_pago", datetime.now().strftime("%Y-%m-%d"))).split("-")[0])
-                            
-                            anios = [anio_db - 1, anio_db, anio_db + 1]
-                            nuevo_anio = st.selectbox("Año Correspondiente *", anios, index=1)
-                            
-                            nuevo_monto = st.number_input("Monto pagado ($) *", min_value=0, value=int(p_data["monto"]), step=5000)
+                            nuevo_monto = st.number_input("Monto pagado ($) *", min_value=0, value=int(p_data["monto"]), step=1000)
                         
                         with col_m2:
                             try:
@@ -365,12 +479,14 @@ def render_pagos() -> None:
                                 st.error("Debes marcar la casilla de confirmación para guardar.", icon=":material/error:")
                             else:
                                 nuevos_datos = {
-                                    "mes_correspondiente": nuevo_mes,
-                                    "anio_correspondiente": nuevo_anio,
+                                    "concepto_id": p_data.get("concepto_id", CONCEPTO_MENSUALIDAD),
                                     "monto": int(nuevo_monto),
                                     "metodo_pago": nuevo_metodo,
-                                    "fecha_pago": nueva_fecha.strftime("%Y-%m-%d")
+                                    "fecha_pago": nueva_fecha.strftime("%Y-%m-%d"),
                                 }
+                                if not es_mat_edit:
+                                    nuevos_datos["mes_correspondiente"] = nuevo_mes
+                                    nuevos_datos["anio_correspondiente"] = nuevo_anio
                                 if actualizar_pago(p_data["id"], nuevos_datos):
                                     st.session_state.msg_pago_exito = f"El pago de {p_data['jugador_nombre']} fue actualizado correctamente."
                                     obtener_pagos.clear()
@@ -655,14 +771,38 @@ def render_pagos() -> None:
                             st.rerun()
 
         # ── Estado de matriculas ──────────────────────────────────────────
-        matriculas = obtener_estado_cobros(CONCEPTO_MATRICULA, PERIODO_NO_APLICA)
-        if not matriculas:
+        matriculas_todas = obtener_estado_cobros(CONCEPTO_MATRICULA, PERIODO_NO_APLICA)
+        if not matriculas_todas:
             st.info(
                 "No hay matrículas emitidas todavía. Se crean solas al registrar un "
                 "jugador nuevo.",
                 icon=":material/info:",
             )
         else:
+            # Filtros para no mezclar inactivos/retirados en los indicadores de operación diaria
+            fm1, fm2 = st.columns([1.2, 1.8])
+            with fm1:
+                filtro_est_jug = st.selectbox(
+                    "Jugadores a incluir",
+                    ["Solo activos", "Todos (incluye inactivos)"],
+                    index=0,
+                    key="mat_filtro_estado_jug",
+                )
+            with fm2:
+                cats_mat = sorted({m.get("categoria", "Sin Categoría") for m in matriculas_todas})
+                filtro_cat_mat = st.selectbox(
+                    "Filtrar por categoría",
+                    ["Todas"] + cats_mat,
+                    index=0,
+                    key="mat_filtro_cat",
+                )
+
+            matriculas = matriculas_todas
+            if filtro_est_jug == "Solo activos":
+                matriculas = [m for m in matriculas if m.get("jugador_estado", "Activo") == "Activo"]
+            if filtro_cat_mat != "Todas":
+                matriculas = [m for m in matriculas if m.get("categoria") == filtro_cat_mat]
+
             entregas = obtener_entregas_uniforme()
             pagadas = [m for m in matriculas if m["estado"] == "pagado"]
             pendientes = [m for m in matriculas if m["estado"] != "pagado"]
@@ -678,7 +818,7 @@ def render_pagos() -> None:
 
             st.markdown("---")
 
-            # ── Con derecho a uniforme y aun sin entregar ──────────────────
+            # ── Con derecho a uniforme y aun sin entregar (paginado) ───────
             with st.container(border=True):
                 st.subheader(f":material/checkroom: Con derecho a uniforme ({len(por_entregar)})")
                 st.caption("Tienen la matrícula pagada y todavía no han retirado el uniforme.")
@@ -686,8 +826,6 @@ def render_pagos() -> None:
                     st.success("No queda ningún uniforme por entregar.",
                                icon=":material/check_circle:")
                 else:
-                    # Buscador para encontrar rapido al alumno al entregar el
-                    # uniforme (por nombre, RUT, categoria o apoderado).
                     q_unif = st.text_input(
                         "Buscar alumno",
                         placeholder="Buscar por nombre, RUT, categoría o apoderado...",
@@ -707,56 +845,152 @@ def render_pagos() -> None:
                     if not lista_unif:
                         st.info("Ningún alumno coincide con la búsqueda.",
                                 icon=":material/search_off:")
-                    for m in lista_unif:
-                        cu1, cu2 = st.columns([3, 1], vertical_alignment="center")
-                        with cu1:
-                            st.markdown(
-                                f"**{m['jugador_nombre']}** — {m['categoria']}<br>"
-                                f"<span style='color:#6B7280;font-size:13px;'>"
-                                f"Apoderado: {m['apoderado_nombre']}</span>",
-                                unsafe_allow_html=True,
-                            )
-                        with cu2:
-                            if st.button("Entregar", key=f"btn_unif_{m['jugador_id']}",
-                                         type="primary", width="stretch"):
-                                if registrar_entrega_uniforme(m["jugador_id"]):
-                                    st.success(f"Uniforme entregado a {m['jugador_nombre']}.",
-                                               icon=":material/check_circle:")
-                                    st.rerun()
+                    else:
+                        unif_pag, p_u, tp_u, ini_u, fin_u = _render_paginacion_pagos(
+                            lista_unif,
+                            por_pagina=8,
+                            key_prefix="mat_unif_pend",
+                            contexto=f"{filtro_est_jug}:{filtro_cat_mat}:{q_unif}",
+                        )
+                        for m in unif_pag:
+                            cu1, cu2 = st.columns([3, 1], vertical_alignment="center")
+                            with cu1:
+                                st.markdown(
+                                    f"**{m['jugador_nombre']}** — {m['categoria']}<br>"
+                                    f"<span style='color:#6B7280;font-size:13px;'>"
+                                    f"RUT: {m.get('jugador_rut', '')} · Apoderado: {m['apoderado_nombre']}</span>",
+                                    unsafe_allow_html=True,
+                                )
+                            with cu2:
+                                if st.button("Entregar", key=f"btn_unif_{m['jugador_id']}",
+                                             type="primary", width="stretch"):
+                                    if registrar_entrega_uniforme(m["jugador_id"]):
+                                        st.success(f"Uniforme entregado a {m['jugador_nombre']}.",
+                                                   icon=":material/check_circle:")
+                                        st.rerun()
+                        _render_barra_paginacion("mat_unif_pend", p_u, tp_u, ini_u, fin_u, len(lista_unif))
 
-            # ── Uniformes ya entregados ───────────────────────────────────
+            # ── Uniformes ya entregados (paginado) ────────────────────────
             entregados = [m for m in matriculas if m["jugador_id"] in entregas]
             if entregados:
                 with st.container(border=True):
                     st.subheader(f":material/inventory: Uniformes entregados ({len(entregados)})")
+                    ent_pag, p_e, tp_e, ini_e, fin_e = _render_paginacion_pagos(
+                        entregados,
+                        por_pagina=10,
+                        key_prefix="mat_unif_ent",
+                        contexto=f"{filtro_est_jug}:{filtro_cat_mat}",
+                    )
                     df_ent = pd.DataFrame([{
                         "Jugador": m["jugador_nombre"],
+                        "RUT": m.get("jugador_rut", ""),
                         "Categoría": m["categoria"],
                         "Entregado el": entregas.get(m["jugador_id"], ""),
-                    } for m in entregados])
+                    } for m in ent_pag])
                     st.dataframe(df_ent, hide_index=True, width="stretch")
+                    _render_barra_paginacion("mat_unif_ent", p_e, tp_e, ini_e, fin_e, len(entregados))
+
                     with st.expander("Corregir una entrega registrada por error"):
-                        opciones_ent = {m["jugador_nombre"]: m["jugador_id"] for m in entregados}
-                        nombre_anular = st.selectbox("Jugador", list(opciones_ent),
-                                                     index=None, key="sel_anular_unif")
-                        if nombre_anular and st.button("Anular entrega", key="btn_anular_unif"):
-                            if anular_entrega_uniforme(opciones_ent[nombre_anular]):
+                        ent_por_id = {m["jugador_id"]: m for m in entregados}
+                        jid_anular = st.selectbox(
+                            "Jugador",
+                            options=list(ent_por_id.keys()),
+                            format_func=lambda jid: f"{ent_por_id[jid]['jugador_nombre']} ({ent_por_id[jid].get('jugador_rut', '')} — {ent_por_id[jid]['categoria']})",
+                            index=None,
+                            key="sel_anular_unif",
+                        )
+                        if jid_anular and st.button("Anular entrega", key="btn_anular_unif"):
+                            if anular_entrega_uniforme(jid_anular):
                                 st.success("Entrega anulada.", icon=":material/check_circle:")
                                 st.rerun()
 
-            # ── Matriculas pendientes de pago ─────────────────────────────
+            # ── Matriculas pendientes de pago (paginado + exoneración) ────
             if pendientes:
                 with st.container(border=True):
                     st.subheader(f":material/pending_actions: Matrículas pendientes ({len(pendientes)})")
-                    df_pend = pd.DataFrame([{
-                        "Jugador": m["jugador_nombre"],
-                        "Categoría": m["categoria"],
-                        "Apoderado": m["apoderado_nombre"],
-                        "Monto": f"${clp(m['monto'])}",
-                        "Abonado": f"${clp(m['pagado'])}",
-                        "Saldo": f"${clp(m['saldo'])}",
-                    } for m in pendientes])
-                    st.dataframe(df_pend, hide_index=True, width="stretch")
+                    q_pend_m = st.text_input(
+                        "Buscar matrícula pendiente",
+                        placeholder="Buscar por nombre, RUT, categoría o apoderado...",
+                        label_visibility="collapsed",
+                        key="buscar_mat_pend",
+                    ).strip().lower()
+                    lista_pend = pendientes
+                    if q_pend_m:
+                        lista_pend = [
+                            m for m in pendientes
+                            if q_pend_m in (
+                                f"{m.get('jugador_nombre','')} {m.get('jugador_rut','')} "
+                                f"{m.get('categoria','')} {m.get('apoderado_nombre','')}"
+                            ).lower()
+                        ]
+                    if not lista_pend:
+                        st.info("Ninguna matrícula pendiente coincide con la búsqueda.")
+                    else:
+                        pend_pag, p_p, tp_p, ini_p, fin_p = _render_paginacion_pagos(
+                            lista_pend,
+                            por_pagina=10,
+                            key_prefix="mat_pend",
+                            contexto=f"{filtro_est_jug}:{filtro_cat_mat}:{q_pend_m}",
+                        )
+                        df_pend = pd.DataFrame([{
+                            "Jugador": m["jugador_nombre"],
+                            "RUT": m.get("jugador_rut", ""),
+                            "Categoría": m["categoria"],
+                            "Apoderado": m["apoderado_nombre"],
+                            "Monto": f"${clp(m['monto'])}",
+                            "Abonado": f"${clp(m['pagado'])}",
+                            "Saldo": f"${clp(m['saldo'])}",
+                        } for m in pend_pag])
+                        st.dataframe(df_pend, hide_index=True, width="stretch")
+                        _render_barra_paginacion("mat_pend", p_p, tp_p, ini_p, fin_p, len(lista_pend))
+
+                    with st.expander("Exonerar / Anular matrícula (beca o retiro)"):
+                        st.caption(
+                            "Anula el cargo de matrícula dejando el motivo registrado (no borra pagos previos). "
+                            "Puedes reactivarlo luego si fue un error."
+                        )
+                        pend_sin_abono = {m["cargo_id"]: m for m in pendientes}
+                        cid_ex = st.selectbox(
+                            "Seleccionar matrícula pendiente",
+                            options=list(pend_sin_abono.keys()),
+                            format_func=lambda cid: f"{pend_sin_abono[cid]['jugador_nombre']} ({pend_sin_abono[cid].get('jugador_rut', '')} — {pend_sin_abono[cid]['categoria']})",
+                            index=None,
+                            key="sel_exonerar_mat",
+                        )
+                        mot_ex = st.text_input(
+                            "Motivo de exoneración / anulación *",
+                            placeholder="Ej: Beca deportiva, Hermano exonerado, Jugador retirado...",
+                            key="txt_motivo_exonerar_mat",
+                        )
+                        if cid_ex and st.button("Anular / Exonerar matrícula", type="secondary", key="btn_exonerar_mat"):
+                            if anular_cargo_matricula(cid_ex, mot_ex):
+                                st.success("Matrícula exonerada/anulada correctamente.", icon=":material/check_circle:")
+                                st.rerun()
+
+            # ── Matrículas anuladas / exoneradas (para auditoría y reactivación) ──
+            anuladas = obtener_matriculas_anuladas()
+            if anuladas:
+                with st.expander(f":material/history_toggle_off: Matrículas exoneradas / anuladas ({len(anuladas)})", expanded=False):
+                    df_an = pd.DataFrame([{
+                        "Jugador": a["jugador_nombre"],
+                        "RUT": a["jugador_rut"],
+                        "Categoría": a["categoria"],
+                        "Monto original": f"${clp(a['monto'])}",
+                        "Motivo": a["motivo"],
+                    } for a in anuladas])
+                    st.dataframe(df_an, hide_index=True, width="stretch")
+                    an_por_cid = {a["cargo_id"]: a for a in anuladas}
+                    cid_re = st.selectbox(
+                        "Reactivar matrícula anulada por error",
+                        options=list(an_por_cid.keys()),
+                        format_func=lambda cid: f"{an_por_cid[cid]['jugador_nombre']} ({an_por_cid[cid]['motivo']})",
+                        index=None,
+                        key="sel_reactivar_mat",
+                    )
+                    if cid_re and st.button("Reactivar cargo de matrícula", key="btn_reactivar_mat"):
+                        if reactivar_cargo_matricula(cid_re):
+                            st.success("Matrícula reactivada.", icon=":material/check_circle:")
+                            st.rerun()
 
     with tab_comprobantes:
         st.subheader("Comprobantes Pendientes de Aprobación")
@@ -814,7 +1048,20 @@ def render_pagos() -> None:
                         else:
                             st.write(f"**Concepto:** Mensualidad de {mes_nombre} {comp['anio']}")
                         
-                        monto_sugerido = int(comp.get('monto_extraido') or 30000)
+                        if comp.get("monto_extraido"):
+                            monto_sugerido = int(float(comp["monto_extraido"]))
+                        elif es_mat_comp:
+                            cargo_mat_c = next(
+                                (c for c in obtener_cargos_jugador(comp["jugador_id"])
+                                 if c["concepto_id"] == CONCEPTO_MATRICULA),
+                                None,
+                            )
+                            if cargo_mat_c and float(cargo_mat_c.get("saldo") or 0) > 0:
+                                monto_sugerido = int(float(cargo_mat_c["saldo"]))
+                            else:
+                                monto_sugerido = int(monto_por_defecto(CONCEPTO_MATRICULA) or 32000)
+                        else:
+                            monto_sugerido = int(monto_por_defecto(CONCEPTO_MENSUALIDAD) or 29000)
                         banco = comp.get('banco_extraido') or "Transferencia"
                         fecha_comp = comp.get('fecha_extraido') or date.today().strftime("%Y-%m-%d")
                         

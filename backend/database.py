@@ -657,11 +657,16 @@ def guardar_pago(pago_data: dict) -> bool:
     El periodo del pago debe coincidir con el del cargo que salda, porque la
     vista v_estado_cargos cruza ambos hechos por (jugador, concepto, periodo).
     Para la matricula, que es un cobro unico sin mes, se usa el miembro
-    "No aplica" de dim_tiempo.
+    "No aplica" de dim_tiempo y se asegura que el cargo exista en fact_cargos.
     """
     try:
         from backend.utils import MESES
-        from backend.cobros import CONCEPTO_MATRICULA, PERIODO_NO_APLICA
+        from backend.cobros import (
+            CONCEPTO_MATRICULA,
+            PERIODO_NO_APLICA,
+            asegurar_cargo_matricula,
+            limpiar_cache_cobros,
+        )
         pago_data = pago_data.copy()
 
         fecha_str = pago_data.pop("fecha_pago")
@@ -674,6 +679,8 @@ def guardar_pago(pago_data: dict) -> bool:
         anio = pago_data.pop("anio_correspondiente", None)
         if concepto_id == CONCEPTO_MATRICULA:
             pago_data["fk_tiempo_periodo"] = PERIODO_NO_APLICA
+            if pago_data.get("jugador_id"):
+                asegurar_cargo_matricula(pago_data["jugador_id"])
         else:
             idx_mes = MESES.index(mes) + 1
             pago_data["fk_tiempo_periodo"] = int(f"{anio}{idx_mes:02d}01")
@@ -683,7 +690,7 @@ def guardar_pago(pago_data: dict) -> bool:
 
         get_supabase().table("fact_pagos").insert(pago_data).execute()
 
-        from backend.cobros import limpiar_cache_cobros
+        obtener_pagos.clear()
         limpiar_cache_cobros()
         return True
     except Exception as e:
@@ -694,24 +701,41 @@ def guardar_pago(pago_data: dict) -> bool:
 def actualizar_pago(id: str, datos: dict) -> bool:
     try:
         from backend.utils import MESES
+        from backend.cobros import CONCEPTO_MATRICULA, PERIODO_NO_APLICA, limpiar_cache_cobros
+
         datos = datos.copy()
+        # Verificar concepto real del pago para nunca corromper fk_tiempo_periodo de una matrícula
+        concepto_id = datos.get("concepto_id")
+        if concepto_id is None:
+            res_orig = get_supabase().table("fact_pagos").select("concepto_id").eq("id", id).limit(1).execute()
+            if res_orig.data:
+                concepto_id = int(res_orig.data[0].get("concepto_id") or 1)
+        es_matricula = int(concepto_id or 1) == CONCEPTO_MATRICULA
+
         if "fecha_pago" in datos:
             datos["fk_tiempo_pago"] = _fecha_to_fk_tiempo(datos.pop("fecha_pago"))
             _asegurar_fk_tiempo(datos["fk_tiempo_pago"])
-            
-        if "mes_correspondiente" in datos and "anio_correspondiente" in datos:
+
+        if es_matricula:
+            datos.pop("mes_correspondiente", None)
+            datos.pop("anio_correspondiente", None)
+            datos["fk_tiempo_periodo"] = PERIODO_NO_APLICA
+        elif "mes_correspondiente" in datos and "anio_correspondiente" in datos:
             mes = datos.pop("mes_correspondiente")
             anio = datos.pop("anio_correspondiente")
-            idx_mes = MESES.index(mes) + 1
-            datos["fk_tiempo_periodo"] = int(f"{anio}{idx_mes:02d}01")
-            _asegurar_fk_tiempo(datos["fk_tiempo_periodo"])
-            
+            if mes in MESES:
+                idx_mes = MESES.index(mes) + 1
+                datos["fk_tiempo_periodo"] = int(f"{anio}{idx_mes:02d}01")
+                _asegurar_fk_tiempo(datos["fk_tiempo_periodo"])
+
         datos["actualizado_por"] = st.session_state.user.get("id")
-            
+
         res = get_supabase().table("fact_pagos").update(datos).eq("id", id).execute()
         if not res.data:
             st.error("No se pudo actualizar el pago.", icon=":material/error:")
             return False
+        obtener_pagos.clear()
+        limpiar_cache_cobros()
         return True
     except Exception as e:
         logger.error(f"Error al actualizar pago: {e}")
@@ -720,10 +744,14 @@ def actualizar_pago(id: str, datos: dict) -> bool:
 
 def eliminar_pago(id: str) -> bool:
     try:
+        from backend.cobros import limpiar_cache_cobros
+
         res = get_supabase().table("fact_pagos").delete().eq("id", id).execute()
         if not res.data:
             st.error("No se pudo eliminar el pago.", icon=":material/error:")
             return False
+        obtener_pagos.clear()
+        limpiar_cache_cobros()
         return True
     except Exception as e:
         logger.error(f"Error al eliminar pago: {e}")
@@ -731,42 +759,78 @@ def eliminar_pago(id: str) -> bool:
         return False
 
 @user_cached(ttl=60)
-def obtener_pagos(mes: Optional[str] = None, anio: Optional[str] = None) -> list:
+def obtener_pagos(
+    mes: Optional[str] = None,
+    anio: Optional[str] = None,
+    concepto_id: Optional[int] = None,
+) -> list:
     try:
         from backend.utils import MESES
+        from backend.cobros import CONCEPTO_MATRICULA
+
         query = get_supabase().table("fact_pagos").select(
             "*, dim_jugador(nombre, rut, dim_categoria(nombre)), "
             "tpago:dim_tiempo!fact_pagos_fk_tiempo_pago_fkey(fecha), "
             "tperiodo:dim_tiempo!fact_pagos_fk_tiempo_periodo_fkey(mes, anio)"
         )
-        
-        if mes and anio:
-            idx_mes = MESES.index(mes) + 1
-            fk_tiempo_periodo = int(f"{anio}{idx_mes:02d}01")
-            query = query.eq("fk_tiempo_periodo", fk_tiempo_periodo)
-            
+
+        if concepto_id is not None:
+            query = query.eq("concepto_id", int(concepto_id))
+
         res = query.order("fk_tiempo_pago", desc=True).execute()
+
+        idx_mes_filtro = (MESES.index(mes) + 1) if (mes and mes in MESES) else None
+        anio_filtro = int(anio) if anio else None
+
         pagos_procesados = []
         if res.data:
             for p in res.data:
-                jug = p.get("dim_jugador") or {}
-                cat = jug.get("dim_categoria") or {}
+                cid = int(p.get("concepto_id") or 1)
+                es_mat = cid == CONCEPTO_MATRICULA
                 t_pago = p.get("tpago") or {}
                 t_per = p.get("tperiodo") or {}
-                
+                fecha_pago_str = str(t_pago.get("fecha") or "1900-01-01")
+                try:
+                    anio_pago = int(fecha_pago_str[:4])
+                    mes_pago = int(fecha_pago_str[5:7])
+                except (ValueError, IndexError):
+                    anio_pago, mes_pago = 1900, 1
+
+                # Filtrado coherente: mensualidades por periodo cobrado; matrículas por fecha de pago real
+                if es_mat:
+                    if anio_filtro is not None and anio_pago != anio_filtro:
+                        continue
+                    if idx_mes_filtro is not None and mes_pago != idx_mes_filtro:
+                        continue
+                else:
+                    per_anio = int(t_per.get("anio") or 0)
+                    per_mes = int(t_per.get("mes") or 0)
+                    if anio_filtro is not None and per_anio != anio_filtro:
+                        continue
+                    if idx_mes_filtro is not None and per_mes != idx_mes_filtro:
+                        continue
+
+                jug = p.get("dim_jugador") or {}
+                cat = jug.get("dim_categoria") or {}
+
                 p_out = p.copy()
+                p_out["concepto_id"] = cid
+                p_out["concepto_nombre"] = "Matrícula" if es_mat else "Mensualidad"
                 p_out["jugador_nombre"] = jug.get("nombre", "Desconocido")
                 p_out["jugador_rut"] = jug.get("rut", "Desconocido")
                 p_out["categoria"] = cat.get("nombre", "Sin Categoría")
-                
-                p_out["fecha_pago"] = t_pago.get("fecha", "1900-01-01")
-                if t_per:
-                    p_out["mes_correspondiente"] = MESES[t_per.get("mes", 1) - 1]
-                    p_out["anio_correspondiente"] = t_per.get("anio", 1900)
+                p_out["fecha_pago"] = fecha_pago_str
+
+                if es_mat:
+                    p_out["mes_correspondiente"] = "Matrícula (única)"
+                    p_out["anio_correspondiente"] = anio_pago
+                elif t_per:
+                    p_out["mes_correspondiente"] = MESES[max(1, min(12, int(t_per.get("mes", 1)))) - 1]
+                    p_out["anio_correspondiente"] = int(t_per.get("anio", 1900))
                 else:
                     p_out["mes_correspondiente"] = "Desconocido"
                     p_out["anio_correspondiente"] = 0
-                
+
                 p_out.pop("dim_jugador", None)
                 p_out.pop("tpago", None)
                 p_out.pop("tperiodo", None)
