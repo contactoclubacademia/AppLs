@@ -8,7 +8,6 @@ Diseno corporativo: contenedores con borde, botones primary, iconos Material.
 """
 
 
-import io
 import logging
 from collections import Counter
 from datetime import datetime
@@ -20,6 +19,7 @@ from backend.database import (obtener_jugadores, obtener_categorias,
                       actualizar_jugador, eliminar_jugador, activar_jugador)
 from backend.utils import format_cat, verificar_permisos
 from backend.plantilla_excel import (generar_plantilla_jugadores,
+                      exportar_excel_corporativo,
                       NOMBRES_COLUMNAS, MAX_FILAS)
 from backend.carga_masiva import (COL_FILA, clave_rut, clave_texto, entero,
                       fila_de, huella_archivo, leer_excel, limpiar_celda,
@@ -188,6 +188,8 @@ def _cb_guardar_jugadores(validos: list[dict], huella: str) -> None:
         ss["carga_jug_guardando"] = False
     if guardados:
         ss["carga_jug_huella_guardada"] = huella
+        from backend.notificaciones import notificar_carga_masiva
+        notificar_carga_masiva("jugadores", guardados)
     ss["carga_jug_resultado"] = {"guardados": guardados,
                                  "fallidos": [{"Fila Excel": f, "Motivo": m} for f, m in fallidos]}
 
@@ -198,30 +200,38 @@ def _cargar_df(archivo):
                       nombre_hoja="Jugadores", max_filas=MAX_FILAS)
 
 
+def _step(n: int, titulo: str, caption: str = "") -> None:
+    st.markdown(
+        f'<div class="step-header">'
+        f'<span class="step-num">{n}</span>'
+        f'<span class="step-title">{titulo}</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+    if caption:
+        st.markdown(f'<p class="step-caption">{caption}</p>', unsafe_allow_html=True)
+
+
 def _render_carga_masiva_jugadores(categorias, jugadores_todos) -> None:
     with st.container(border=True):
         st.subheader(":material/upload_file: Carga Masiva de Jugadores")
-        st.write("Sube un archivo Excel para agregar o registrar múltiples jugadores rápidamente.")
+        st.caption("Sube un archivo Excel para agregar o registrar múltiples jugadores rápidamente.")
 
-        st.markdown("##### 1. Descarga la plantilla")
-        st.caption(
-            "La plantilla trae las categorías actuales como lista desplegable, "
-            "columna **resultado_validacion** en vivo (OK en verde o error en rojo) "
-            "e instrucciones. Se genera actualizada cada vez que la descargas."
-        )
+        _step(1, "Descarga la plantilla",
+              "Incluye categorías como lista desplegable, columna <b>resultado_validacion</b> en vivo "
+              "(OK en verde o error en rojo) e instrucciones. Se genera actualizada cada vez.")
         try:
             st.download_button(
                 label=":material/download: Descargar Plantilla Oficial",
                 data=generar_plantilla_jugadores(categorias, jugadores_existentes=jugadores_todos),
                 file_name="Plantilla_Jugadores.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="secondary",
+                type="primary",
             )
         except Exception as e:  # noqa: BLE001
             logger.error(f"Error al generar plantilla: {e}")
             st.error("No se pudo generar la plantilla. Intenta recargar la página.", icon=":material/error:")
 
-        # Resultado del último guardado (sobrevive al rerun)
         res = st.session_state.pop("carga_jug_resultado", None)
         if res:
             if res["guardados"]:
@@ -231,7 +241,7 @@ def _render_carga_masiva_jugadores(categorias, jugadores_todos) -> None:
                 st.warning(f"{len(res['fallidos'])} fila(s) no se guardaron:", icon=":material/warning:")
                 st.dataframe(pd.DataFrame(res["fallidos"]), width="stretch", hide_index=True)
 
-        st.markdown("##### 2. Sube el Excel completado")
+        _step(2, "Sube el Excel completado")
         archivo = st.file_uploader("Selecciona el archivo (.xlsx)", type=["xlsx"], key="up_jug_excel")
         if archivo is None:
             return
@@ -252,9 +262,9 @@ def _render_carga_masiva_jugadores(categorias, jugadores_todos) -> None:
             st.warning(aviso, icon=":material/warning:")
             return
 
-        st.markdown("##### 3. Revisa, corrige y guarda")
-        st.caption("Esta es la lista que se va a subir. Puedes editar cualquier celda aquí mismo. "
-                   "Todos los campos son obligatorios. «Fila Excel» es la fila de tu archivo.")
+        _step(3, "Revisa, corrige y guarda",
+              "Puedes editar cualquier celda aquí mismo. "
+              "Todos los campos son obligatorios. «Fila Excel» es la fila de tu archivo.")
 
         opciones = [c["nombre"] for c in categorias]
         extras = [v for v in df_base["Categoria"].unique() if v and v not in opciones]
@@ -374,15 +384,14 @@ def render_plantillas() -> None:
                 })
 
                 st.dataframe(df, width="stretch", hide_index=True)
-                
+
                 st.write("")
-                excel_buffer = io.BytesIO()
-                with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
-                    df.to_excel(writer, index=False, sheet_name="Jugadores")
-                
                 st.download_button(
                     label=":material/download: Descargar Listado en Excel",
-                    data=excel_buffer.getvalue(),
+                    data=exportar_excel_corporativo(
+                        {"Jugadores": df},
+                        titulo="Listado de Jugadores",
+                    ),
                     file_name="Listado_Jugadores.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     type="primary"

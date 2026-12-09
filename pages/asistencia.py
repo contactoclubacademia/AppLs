@@ -9,7 +9,6 @@ historial mensual con filtros sin pérdida de vista.
 
 import base64
 import hashlib
-import io
 import logging
 import re
 from datetime import date, datetime
@@ -40,6 +39,7 @@ from backend.plantilla_excel import (
     ESTADOS_ASISTENCIA_VALIDOS,
     MAX_FILAS,
     NOMBRES_COLUMNAS_ASISTENCIA,
+    exportar_excel_corporativo,
     generar_plantilla_asistencia,
 )
 from backend.qr_utils import (
@@ -926,13 +926,12 @@ def _render_historial_asistencia(categorias: list) -> None:
 
         st.dataframe(df_historial, width="stretch", hide_index=True)
 
-        excel_buffer = io.BytesIO()
-        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-            df_historial.to_excel(writer, index=False, sheet_name="Asistencia")
-
         st.download_button(
             label=":material/download: Descargar Historial en Excel",
-            data=excel_buffer.getvalue(),
+            data=exportar_excel_corporativo(
+                {"Asistencia": df_historial},
+                titulo=f"Historial de Asistencia — {mes_str} {anio_str}",
+            ),
             file_name=f"Historial_Asistencia_{mes_str}_{anio_str}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="secondary",
@@ -1253,14 +1252,12 @@ def _render_historial_profesores(categorias_por_prof: dict) -> None:
 
         st.dataframe(df_mostrar, width="stretch", hide_index=True)
 
-        excel_buffer = io.BytesIO()
-        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-            df_resumen.to_excel(writer, index=False, sheet_name="Resumen")
-            df_detalle.to_excel(writer, index=False, sheet_name="Detalle")
-
         st.download_button(
             label=":material/download: Descargar Asistencia de Profesores (Excel)",
-            data=excel_buffer.getvalue(),
+            data=exportar_excel_corporativo(
+                {"Resumen": df_resumen, "Detalle": df_detalle},
+                titulo=f"Asistencia de Profesores — {mes_str} {anio_str}",
+            ),
             file_name=f"Asistencia_Profesores_{mes_str}_{anio_str}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="secondary",
@@ -1846,8 +1843,22 @@ def _cb_guardar_asistencia(validos: list[dict], nombre_cat: dict, huella: str) -
         ss["carga_asist_guardando"] = False
     if total:
         ss["carga_asist_huella_guardada"] = huella
+        from backend.notificaciones import notificar_carga_masiva
+        notificar_carga_masiva("registros de asistencia", total)
     ss["carga_asist_resultado"] = {"guardados": total, "sesiones_ok": ok_ses,
                                    "sesiones_err": len(err), "detalle_err": err}
+
+
+def _step_asist(n: int, titulo: str, caption: str = "") -> None:
+    st.markdown(
+        f'<div class="step-header">'
+        f'<span class="step-num">{n}</span>'
+        f'<span class="step-title">{titulo}</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+    if caption:
+        st.markdown(f'<p class="step-caption">{caption}</p>', unsafe_allow_html=True)
 
 
 def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
@@ -1861,24 +1872,22 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
     ]
 
     with st.container(border=True):
-        st.subheader(":material/upload_file: Carga Masiva de Asistencia (Excel)")
-        st.write(
+        st.subheader(":material/upload_file: Carga Masiva de Asistencia")
+        st.caption(
             "Carga múltiples registros de asistencia en lote usando la plantilla oficial con autocompletado "
             "de profesor/jugador y validación automática."
         )
 
-        st.markdown("##### 1. Descarga la plantilla")
-        st.caption(
-            "Incluye el catálogo actualizado de alumnos activos, listas desplegables y la columna "
-            "**resultado_validacion** en vivo (OK en verde o error en rojo si la categoría no coincide con el jugador)."
-        )
+        _step_asist(1, "Descarga la plantilla",
+                    "Incluye el catálogo actualizado de alumnos activos, listas desplegables y la columna "
+                    "<b>resultado_validacion</b> en vivo (OK en verde o error en rojo si la categoría no coincide).")
         try:
             st.download_button(
                 label=":material/download: Descargar Plantilla de Asistencia",
                 data=generar_plantilla_asistencia(jugadores_alcance, categorias),
                 file_name="Plantilla_Asistencia.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="secondary",
+                type="primary",
                 key="dl_plantilla_asistencia",
             )
         except Exception as e:  # noqa: BLE001
@@ -1895,7 +1904,7 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
                 st.error(f"No se pudieron guardar {res['sesiones_err']} sesión(es): "
                          + ", ".join(res["detalle_err"]), icon=":material/error:")
 
-        st.markdown("##### 2. Sube el Excel completado")
+        _step_asist(2, "Sube el Excel completado")
         archivo = st.file_uploader("Selecciona el archivo de asistencia (.xlsx)", type=["xlsx"], key="up_asist_excel")
         if archivo is None:
             return
@@ -1915,9 +1924,9 @@ def _render_carga_masiva_asistencia(categorias: list[dict]) -> None:
             st.warning(aviso, icon=":material/warning:")
             return
 
-        st.markdown("##### 3. Revisa, corrige y guarda")
-        st.caption("Puedes corregir cualquier celda directamente en la tabla antes de guardar. "
-                   "Si una asistencia ya existía para ese día, se actualiza (no se duplica).")
+        _step_asist(3, "Revisa, corrige y guarda",
+                    "Puedes corregir cualquier celda directamente en la tabla antes de guardar. "
+                    "Si una asistencia ya existía para ese día, se actualiza (no se duplica).")
 
         # Los selectbox solo aceptan valores de la lista: normalizar lo escrito distinto
         mapa_est = {clave_texto(e): e for e in ESTADOS_ASISTENCIA_VALIDOS}
