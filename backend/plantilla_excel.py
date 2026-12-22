@@ -24,6 +24,7 @@ from __future__ import annotations
 import io
 import re
 from datetime import date, datetime
+from backend.utils import hoy_chile
 
 from openpyxl import Workbook
 from openpyxl.comments import Comment
@@ -60,8 +61,16 @@ COLUMNAS = [
      "Teléfono alternativo para emergencias."),
     ("Correo Apoderado",      True,  28, "correo@ejemplo.cl",
      "Correo electrónico del apoderado. Debe tener @."),
+    # Opcionales, para alumnos antiguos que ya pagaron antes de usar la app.
+    # Van al final: la fórmula de validación usa posiciones fijas (A..I).
+    ("Matricula Pagada",      False, 18, "Sí",
+     "Sí si el alumno YA pagó su matrícula antes de usar el sistema (no se registra "
+     "como ingreso). Vacío o No = la matrícula queda pendiente de pago."),
+    ("Uniforme Entregado",    False, 19, "Sí",
+     "Sí si el alumno ya tiene su uniforme. Vacío o No = queda por entregar."),
 ]
 NOMBRES_COLUMNAS = [c[0] for c in COLUMNAS]
+COLUMNAS_SI_NO = ["Matricula Pagada", "Uniforme Entregado"]
 COLUMNAS_OBLIGATORIAS = [c[0] for c in COLUMNAS if c[1]]
 
 # -----------------------------------------------------------------------------
@@ -451,7 +460,7 @@ def _reordenar_hojas(wb: Workbook, orden_preferido: list[str], activa: int = 0) 
 
 def generar_plantilla_jugadores(categorias=None, jugadores_existentes=None) -> bytes:
     """Genera la plantilla .xlsx de carga masiva de jugadores con validación en vivo."""
-    anio_actual = datetime.now().year
+    anio_actual = hoy_chile().year
     wb = Workbook()
     ws = wb.active
     ws.title = "Jugadores"
@@ -601,6 +610,19 @@ def generar_plantilla_jugadores(categorias=None, jugadores_existentes=None) -> b
     ws.add_data_validation(dv_anio)
     dv_anio.add(f"{letra_anio}2:{letra_anio}{r_fin}")
 
+    for nom_sn in COLUMNAS_SI_NO:
+        col_sn = NOMBRES_COLUMNAS.index(nom_sn) + 1
+        cols_con_dv.add(col_sn)
+        letra_sn = get_column_letter(col_sn)
+        dv_sn = DataValidation(type="list", formula1='"Sí,No"', allow_blank=True,
+                               showInputMessage=True, showErrorMessage=True)
+        dv_sn.promptTitle = nom_sn
+        dv_sn.prompt = "Opcional. Elige Sí o No (vacío = No)."
+        dv_sn.error = "Elige Sí o No de la lista."
+        dv_sn.errorTitle = "Valor no válido"
+        ws.add_data_validation(dv_sn)
+        dv_sn.add(f"{letra_sn}2:{letra_sn}{r_fin}")
+
     for idx_c, (nom_c, obl_c, _w, ej_c, ay_c) in enumerate(COLUMNAS, start=1):
         if idx_c not in cols_con_dv:
             _agregar_tooltip_celda(ws, idx_c, nom_c, ay_c, ejemplo=ej_c, obligatorio=obl_c, r_fin=r_fin)
@@ -621,6 +643,8 @@ def generar_plantilla_jugadores(categorias=None, jugadores_existentes=None) -> b
         "Importante:",
         "•  Los encabezados, «resultado_validacion» y «Catalogos» están protegidos para evitar borrar fórmulas.",
         "•  El RUT se valida con su dígito verificador. Ej: 12345678-5 (puntos y guion son opcionales).",
+        "•  «Matricula Pagada» y «Uniforme Entregado» son opcionales: úsalas para alumnos antiguos",
+        "   que ya pagaron su matrícula o ya tienen uniforme. No se registran como ingresos.",
         "",
     ]
     tabla_ref = [

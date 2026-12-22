@@ -7,3 +7,4 @@ Pillow>=10.0.0
 cryptography>=42.0.0
 qrcode>=7.4.0
 opencv-python-headless>=4.9.0
+tzdata>=2024.1

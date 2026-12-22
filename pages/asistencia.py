@@ -49,15 +49,15 @@ from backend.qr_utils import (
     segundos_restantes_qr,
     validar_codigo_qr_profesor_detallado,
 )
-from backend.utils import MESES, verificar_permisos
+from backend.utils import MESES, hoy_chile, verificar_permisos
 from ui.componentes.qr_scanner import escaner_qr
 
 _OPCIONES_ESTADO = ["Presente", "Ausente", "Justificado"]
 
-# Los jugadores parten en Presente (se pasa lista y se descuentan los que
-# faltan). Los profesores parten en Ausente: son pocos, y se marca a los
-# que efectivamente llegaron, sea a mano o escaneando su QR.
-_ESTADO_PROF_POR_DEFECTO = "Ausente"
+# Jugadores y profesores parten SIN MARCAR (None) cuando el registro es nuevo:
+# la asistencia solo se puede guardar cuando todos tienen un estado explícito.
+# Así nadie queda "Presente" por defecto sin que alguien lo haya revisado.
+_ESTADO_PROF_POR_DEFECTO = None
 
 _SVG_GRUPO = (
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
@@ -623,9 +623,12 @@ def _sincronizar_borrador(cat_id: str, fecha_str: str, jugadores: list) -> None:
         for j in jugadores:
             jid = j["id"]
             reg = previa.get(jid, {})
-            est = reg.get("estado", "Presente")
+            # Registro nuevo => sin marcar (None): hay que decidir jugador por
+            # jugador (o usar "Todos Presentes"); así no se guarda "Presente"
+            # a quien nadie revisó. Lo ya guardado conserva su estado.
+            est = reg.get("estado")
             if est not in _OPCIONES_ESTADO:
-                est = "Presente"
+                est = None
             borrador[jid] = {
                 "estado": est,
                 "obs": reg.get("observacion") or "",
@@ -637,18 +640,19 @@ def _sincronizar_borrador(cat_id: str, fecha_str: str, jugadores: list) -> None:
         borrador = st.session_state.setdefault("asist_draft", {})
         for j in jugadores:
             if j["id"] not in borrador:
-                borrador[j["id"]] = {"estado": "Presente", "obs": ""}
+                borrador[j["id"]] = {"estado": None, "obs": ""}
 
 
 def _actualizar_estado_jugador(jid: str, widget_key: str) -> None:
-    """Callback al cambiar el segmented_control de un jugador."""
+    """Callback al cambiar el segmented_control de un jugador.
+
+    Si el usuario vuelve a pulsar la opción activa, el control queda sin
+    selección (None) y el jugador pasa a "sin marcar".
+    """
     val = st.session_state.get(widget_key)
     borrador = st.session_state.get("asist_draft", {})
     if jid in borrador:
-        if val in _OPCIONES_ESTADO:
-            borrador[jid]["estado"] = val
-        else:
-            st.session_state[widget_key] = borrador[jid]["estado"]
+        borrador[jid]["estado"] = val if val in _OPCIONES_ESTADO else None
 
 
 def _actualizar_obs_jugador(jid: str, widget_key: str) -> None:
@@ -671,12 +675,20 @@ def _render_tomar_asistencia(categorias: list) -> None:
     with c_fecha:
         fecha_sel = st.date_input(
             "Fecha de asistencia",
-            value=date.today(),
+            value=hoy_chile(),
             format="DD/MM/YYYY",
             key="asist_fecha_sel",
         )
 
     if not cat_sel or not isinstance(cat_sel, dict):
+        return
+
+    # Sin max_value en el widget: si se escribe una fecha futura, Streamlit la
+    # marcaba en rojo pero devolvía la fecha anterior y se guardaba otra en
+    # silencio. Se valida aquí, con un mensaje visible.
+    if fecha_sel and fecha_sel > hoy_chile():
+        st.error("No se puede registrar asistencia de una fecha futura. Elige hoy o un día anterior.",
+                 icon=":material/event_busy:")
         return
 
     cat_id = cat_sel["id"]
@@ -704,7 +716,8 @@ def _render_tomar_asistencia(categorias: list) -> None:
     # Calcular KPIs en vivo usando todo el plantel de la categoría
     total = len(jugadores)
     presentes = sum(1 for j in jugadores if borrador[j["id"]]["estado"] == "Presente")
-    ausentes_justif = total - presentes
+    ausentes_justif = sum(1 for j in jugadores if borrador[j["id"]]["estado"] in ("Ausente", "Justificado"))
+    sin_marcar = total - presentes - ausentes_justif
     pct = round((presentes / total) * 100) if total else 0
 
     _render_kpi_cards(total, presentes, ausentes_justif, pct)
@@ -771,11 +784,11 @@ def _render_tomar_asistencia(categorias: list) -> None:
                     )
                 with col_est:
                     seg_key = f"seg_{ver}_{jid}"
+                    # Sin selección inicial para registros nuevos (default=None)
                     st.segmented_control(
                         "Estado",
                         options=_OPCIONES_ESTADO,
                         default=borrador[jid]["estado"],
-                        required=True,
                         label_visibility="collapsed",
                         width="stretch",
                         key=seg_key,
@@ -804,7 +817,12 @@ def _render_tomar_asistencia(categorias: list) -> None:
             unsafe_allow_html=True,
         )
     with f_right:
-        if st.button("Guardar Asistencia", icon=":material/save:", type="primary", width="stretch", key="btn_guardar_asist"):
+        if sin_marcar > 0:
+            st.caption(f"Faltan {sin_marcar} por marcar")
+        if st.button(
+            "Guardar Asistencia", icon=":material/save:", type="primary", width="stretch",
+            key="btn_guardar_asist", disabled=sin_marcar > 0,
+        ):
             registros = [
                 {
                     "jugador_id": j["id"],
@@ -826,8 +844,8 @@ def _render_historial_asistencia(categorias: list) -> None:
     with st.container(border=True):
         st.subheader(":material/history: Historial y Estadísticas Mensuales")
 
-        mes_actual = date.today().month
-        anio_actual = date.today().year
+        mes_actual = hoy_chile().month
+        anio_actual = hoy_chile().year
         # El filtro por categoria solo tiene sentido con mas de una: un profesor
         # con una sola categoria asignada no debe verlo.
         multi_cat = len(categorias) > 1
@@ -951,11 +969,10 @@ def _sincronizar_borrador_profesores(fecha_str: str, profesores: list) -> None:
         for p in profesores:
             pid = p["id"]
             reg = previa.get(pid, {})
-            # Los profesores arrancan en Ausente y se marcan los que vinieron
-            # (al reves que los jugadores, que parten en Presente): son pocos
-            # y lo normal es confirmar asistencia uno a uno, ademas de que el
-            # escaneo del QR va marcando Presente a medida que llegan.
-            est = reg.get("estado", _ESTADO_PROF_POR_DEFECTO)
+            # Igual que con los jugadores, un registro nuevo parte SIN MARCAR:
+            # hay que confirmar a cada profesor (el escaneo del QR ya marca
+            # Presente a medida que llegan y eso se guarda directo).
+            est = reg.get("estado")
             if est not in _OPCIONES_ESTADO:
                 est = _ESTADO_PROF_POR_DEFECTO
             borrador[pid] = {
@@ -978,10 +995,7 @@ def _actualizar_estado_profesor(pid: str, widget_key: str) -> None:
     val = st.session_state.get(widget_key)
     borrador = st.session_state.get("asist_prof_draft", {})
     if pid in borrador:
-        if val in _OPCIONES_ESTADO:
-            borrador[pid]["estado"] = val
-        else:
-            st.session_state[widget_key] = borrador[pid]["estado"]
+        borrador[pid]["estado"] = val if val in _OPCIONES_ESTADO else None
 
 
 def _actualizar_obs_profesor(pid: str, widget_key: str) -> None:
@@ -997,10 +1011,18 @@ def _render_tomar_asistencia_profesores(profesores: list, categorias_por_prof: d
     with c_fecha:
         fecha_sel = st.date_input(
             "Fecha de asistencia",
-            value=date.today(),
+            value=hoy_chile(),
             format="DD/MM/YYYY",
             key="asist_prof_fecha_sel",
         )
+
+    # Sin max_value en el widget: si se escribe una fecha futura, Streamlit la
+    # marcaba en rojo pero devolvía la fecha anterior y se guardaba otra en
+    # silencio. Se valida aquí, con un mensaje visible.
+    if fecha_sel and fecha_sel > hoy_chile():
+        st.error("No se puede registrar asistencia de una fecha futura. Elige hoy o un día anterior.",
+                 icon=":material/event_busy:")
+        return
 
     fecha_str = fecha_sel.strftime("%Y-%m-%d")
     _sincronizar_borrador_profesores(fecha_str, profesores)
@@ -1017,7 +1039,8 @@ def _render_tomar_asistencia_profesores(profesores: list, categorias_por_prof: d
 
     total = len(profesores)
     presentes = sum(1 for p in profesores if borrador[p["id"]]["estado"] == "Presente")
-    ausentes_justif = total - presentes
+    ausentes_justif = sum(1 for p in profesores if borrador[p["id"]]["estado"] in ("Ausente", "Justificado"))
+    sin_marcar = total - presentes - ausentes_justif
     pct = round((presentes / total) * 100) if total else 0
 
     _render_kpi_cards(
@@ -1101,7 +1124,6 @@ def _render_tomar_asistencia_profesores(profesores: list, categorias_por_prof: d
                         "Estado",
                         options=_OPCIONES_ESTADO,
                         default=borrador[pid]["estado"],
-                        required=True,
                         label_visibility="collapsed",
                         width="stretch",
                         key=seg_key,
@@ -1130,7 +1152,12 @@ def _render_tomar_asistencia_profesores(profesores: list, categorias_por_prof: d
             unsafe_allow_html=True,
         )
     with f_right:
-        if st.button("Guardar Asistencia", icon=":material/save:", type="primary", width="stretch", key="btn_guardar_asist_prof"):
+        if sin_marcar > 0:
+            st.caption(f"Faltan {sin_marcar} por marcar")
+        if st.button(
+            "Guardar Asistencia", icon=":material/save:", type="primary", width="stretch",
+            key="btn_guardar_asist_prof", disabled=sin_marcar > 0,
+        ):
             registros = [
                 {
                     "profesor_id": p["id"],
@@ -1152,8 +1179,8 @@ def _render_historial_profesores(categorias_por_prof: dict) -> None:
     with st.container(border=True):
         st.subheader(":material/history: Historial Mensual de Profesores")
 
-        mes_actual = date.today().month
-        anio_actual = date.today().year
+        mes_actual = hoy_chile().month
+        anio_actual = hoy_chile().year
         cf1, cf2 = st.columns(2)
         with cf1:
             mes_str = st.selectbox("Mes", MESES, index=mes_actual - 1, key="hist_prof_mes_sel")
@@ -1367,10 +1394,18 @@ def _render_escanear_qr_profesores(profesores: list, categorias: list) -> None:
     """Escáner QR continuo en vivo para que el Administrador marque asistencia de profesores."""
     fecha_sel = st.date_input(
         "Fecha de asistencia",
-        value=date.today(),
+        value=hoy_chile(),
         format="DD/MM/YYYY",
         key="qr_prof_fecha_sel",
     )
+
+    # Sin max_value en el widget: si se escribe una fecha futura, Streamlit la
+    # marcaba en rojo pero devolvía la fecha anterior y se guardaba otra en
+    # silencio. Se valida aquí, con un mensaje visible.
+    if fecha_sel and fecha_sel > hoy_chile():
+        st.error("No se puede registrar asistencia de una fecha futura. Elige hoy o un día anterior.",
+                 icon=":material/event_busy:")
+        return
 
     fecha_str = fecha_sel.strftime("%Y-%m-%d")
     dia_sem = fecha_sel.isoweekday()  # 1=Lunes .. 7=Domingo
@@ -1776,7 +1811,7 @@ def _cargar_df_asistencia(archivo):
 def _validar_fila_asist(row, jugadores_por_rut: dict, cat_por_nombre: dict, conteo_dups: dict):
     """Devuelve (registro | None, motivo). Nunca lanza excepción."""
     try:
-        dt_ses = parsear_fecha(row.get("fecha_sesion", ""), maximo=min(date(2035, 12, 31), date.today()))
+        dt_ses = parsear_fecha(row.get("fecha_sesion", ""), maximo=min(date(2035, 12, 31), hoy_chile()))
         rut_raw = limpiar_celda(row.get("rut_jugador", ""))
         cat_raw = limpiar_celda(row.get("categoria", ""))
         est_raw = clave_texto(row.get("estado", ""))

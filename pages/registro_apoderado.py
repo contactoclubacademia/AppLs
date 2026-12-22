@@ -473,8 +473,9 @@ def render_registro_apoderado(token: str) -> None:
                     <div class="reg-state-ico reg-state-ico-err">{_SVG_ICONS["error"]}</div>
                     <p class="reg-state-title">Enlace no válido</p>
                     <p class="reg-state-desc">
-                        El link de invitación no existe o ya fue reemplazado por uno más reciente.
-                        Solicita al administrador un enlace actualizado.
+                        Este enlace ya fue usado, fue reemplazado por uno más reciente o no existe.
+                        Si ya creaste tu cuenta, inicia sesión con tu correo. Si no, pide al
+                        administrador un enlace nuevo.
                     </p>
                 </div>
                 ''',

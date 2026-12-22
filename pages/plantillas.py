@@ -11,16 +11,19 @@ Diseno corporativo: contenedores con borde, botones primary, iconos Material.
 import logging
 from collections import Counter
 from datetime import datetime
+from backend.utils import hoy_chile
 
 import pandas as pd
 import streamlit as st
 
 from backend.database import (obtener_jugadores, obtener_categorias,
                       actualizar_jugador, eliminar_jugador, activar_jugador)
-from backend.utils import format_cat, verificar_permisos
+from backend.utils import (correo_valido, format_cat, formatear_celular_chileno,
+                           normalizar_rut_simple, validar_celular_chileno,
+                           validar_nombre_completo, verificar_permisos)
 from backend.plantilla_excel import (generar_plantilla_jugadores,
                       exportar_excel_corporativo,
-                      NOMBRES_COLUMNAS, MAX_FILAS)
+                      NOMBRES_COLUMNAS, COLUMNAS_OBLIGATORIAS, MAX_FILAS)
 from backend.carga_masiva import (COL_FILA, clave_rut, clave_texto, entero,
                       fila_de, huella_archivo, leer_excel, limpiar_celda,
                       normalizar_correo, normalizar_rut, normalizar_telefono,
@@ -62,11 +65,21 @@ def _contexto(df, categorias, jugadores_existentes) -> dict:
                  normalizar_correo(_celda(r, "Correo Apoderado"))))
     return {
         "cat_map": {clave_texto(c["nombre"]): c["id"] for c in categorias},
-        "anio_actual": datetime.now().year,
+        "anio_actual": hoy_chile().year,
         "ruts_bd": {clave_rut(j.get("rut")) for j in (jugadores_existentes or []) if j.get("rut")},
         "ruts_archivo": ruts_archivo,
         "apo_inconsistentes": {k for k, v in apo_datos.items() if len(v) > 1},
     }
+
+
+_SI = {"si", "s", "x", "yes", "y", "1", "true", "verdadero"}
+_NO = {"", "no", "n", "0", "false", "falso"}
+
+
+def _si_no(valor: str) -> bool | None:
+    """'Sí'/'No' (con o sin tilde, vacío = No). None si no se reconoce."""
+    v = clave_texto(valor)
+    return True if v in _SI else False if v in _NO else None
 
 
 def _validar_fila(row, ctx) -> tuple[dict | None, list[str], list[str]]:
@@ -137,9 +150,17 @@ def _validar_fila(row, ctx) -> tuple[dict | None, list[str], list[str]]:
         elif not correo:
             motivos.append("el correo del apoderado no es válido")
 
+        mat_pagada = _si_no(_celda(row, "Matricula Pagada"))
+        if mat_pagada is None:
+            motivos.append("«Matricula Pagada» debe ser Sí o No")
+        unif_entregado = _si_no(_celda(row, "Uniforme Entregado"))
+        if unif_entregado is None:
+            motivos.append("«Uniforme Entregado» debe ser Sí o No")
+
         if motivos:
             return None, motivos, avisos
         return {
+            "_matricula_pagada": bool(mat_pagada), "_uniforme_entregado": bool(unif_entregado),
             "rut": rut, "nombre": nombre, "fecha_nacimiento": f"{anio}-01-01",
             "categoria_id": cat_id, "estado": "Activo",
             "apoderado_nombre": apo_nombre, "apoderado_rut": apo_rut,
@@ -196,8 +217,10 @@ def _cb_guardar_jugadores(validos: list[dict], huella: str) -> None:
 
 def _cargar_df(archivo):
     """Lee el Excel subido. Devuelve (df, error, aviso, info). Nunca lanza excepción."""
+    # Las columnas Sí/No del final son opcionales: un archivo sin ellas también sirve
     return leer_excel(archivo, NOMBRES_COLUMNAS, alias=ALIAS_JUGADORES,
-                      nombre_hoja="Jugadores", max_filas=MAX_FILAS)
+                      nombre_hoja="Jugadores", max_filas=MAX_FILAS,
+                      requeridas=COLUMNAS_OBLIGATORIAS)
 
 
 def _step(n: int, titulo: str, caption: str = "") -> None:
@@ -309,9 +332,13 @@ def render_plantillas() -> None:
 
     st.title(":material/table: Plantillas y Registros")
     
-    if "msg_jugador_exito" in st.session_state:
-        st.success(st.session_state.msg_jugador_exito)
-        del st.session_state.msg_jugador_exito
+    # Contenedor SIEMPRE presente: si el mensaje se dibujara solo a veces, las
+    # pestañas de abajo cambiarían de posición entre recargas y, como tienen key,
+    # el navegador dejaba copias viejas apiladas (pestañas duplicadas).
+    with st.container():
+        if "msg_jugador_exito" in st.session_state:
+            st.success(st.session_state.msg_jugador_exito)
+            del st.session_state.msg_jugador_exito
 
     jugadores_todos = obtener_jugadores()
     categorias = obtener_categorias()
@@ -321,7 +348,8 @@ def render_plantillas() -> None:
         _render_carga_masiva_jugadores(categorias, [])
         return
 
-    tab1, tab2, tab3 = st.tabs(["Listado General", "Modificar Jugadores", "Carga Masiva (Excel)"])
+    tab1, tab2, tab3 = st.tabs(["Listado General", "Modificar Jugadores", "Carga Masiva (Excel)"],
+                               key="tabs_plantillas", on_change="rerun")
 
     with tab1:
         with st.container(border=True):
@@ -356,7 +384,7 @@ def render_plantillas() -> None:
 
         if filtro_categoria != "Todas":
             jugadores_tabla = [j for j in jugadores_tabla if j.get("categoria") == filtro_categoria["nombre"]]
-            profesor_cat = filtro_categoria.get("profesor", "Sin asignar")
+            profesor_cat = filtro_categoria.get("profesor_nombre", "Sin asignar")
             st.caption(f"Profesor a cargo de {filtro_categoria['nombre']}: {profesor_cat or 'Sin asignar'}")
 
         if not jugadores_tabla:
@@ -431,8 +459,11 @@ def render_plantillas() -> None:
                         nuevo_anio = st.number_input("Año de Nacimiento *", value=int(anio_actual), step=1)
                     
                     with c2:
-                        idx_cat = next((i for i, c in enumerate(categorias) if c["nombre"] == j_data.get("categoria")), 0)
-                        nueva_categoria = st.selectbox("Categoría *", categorias, index=idx_cat, format_func=format_cat)
+                        # Sin categoría -> selector vacío (antes mostraba la primera de la
+                        # lista y al guardar el jugador se movía ahí sin querer).
+                        idx_cat = next((i for i, c in enumerate(categorias) if c.get("id") == j_data.get("categoria_id")), None)
+                        nueva_categoria = st.selectbox("Categoría *", categorias, index=idx_cat, format_func=format_cat,
+                                                       placeholder="Sin categoría: elige una")
                     
                     st.markdown("#### Datos del Apoderado")
                     c3, c4 = st.columns(2)
@@ -461,18 +492,54 @@ def render_plantillas() -> None:
                         
                     if btn_guardar:
                         nuevos_datos = {
-                            "nombre": nuevo_nombre.strip(),
+                            "nombre": " ".join(nuevo_nombre.split()),
                             "fecha_nacimiento": f"{int(nuevo_anio)}-01-01",
                             "categoria_id": nueva_categoria["id"] if isinstance(nueva_categoria, dict) else None,
-                            "apoderado_nombre": nuevo_apo_nombre.strip(),
+                            "apoderado_nombre": " ".join(nuevo_apo_nombre.split()),
                             "apoderado_telefono": nuevo_apo_tel.strip(),
                             "telefono_emergencia": nuevo_tel_emergencia.strip(),
-                            "apoderado_rut": nuevo_apo_rut.strip(),
-                            "apoderado_correo": nuevo_apo_correo.strip()
+                            "apoderado_rut": normalizar_rut_simple(nuevo_apo_rut),
+                            "apoderado_correo": nuevo_apo_correo.strip().lower()
                         }
                         campos_obligatorios = [nuevo_nombre, nuevo_apo_nombre, nuevo_apo_tel, nuevo_tel_emergencia, nuevo_apo_rut]
+
+                        # Calidad de datos: solo se exige a lo que el usuario CAMBIÓ,
+                        # para no bloquear la edición de fichas antiguas con datos
+                        # legados (nombres de una palabra, teléfonos fijos, etc.).
+                        def _cambio(nuevo: str, previo) -> bool:
+                            return " ".join(str(nuevo or "").split()) != " ".join(str(previo or "").split())
+
+                        errores_form = []
+                        if _cambio(nuevo_nombre, j_data_nombre):
+                            e = validar_nombre_completo(nuevo_nombre, "El nombre del jugador")
+                            if e:
+                                errores_form.append(e)
+                        if _cambio(nuevo_apo_nombre, j_data.get("apoderado_nombre")):
+                            e = validar_nombre_completo(nuevo_apo_nombre, "El nombre del apoderado")
+                            if e:
+                                errores_form.append(e)
+                        if _cambio(nuevo_apo_tel, j_data.get("apoderado_telefono")):
+                            e = validar_celular_chileno(nuevo_apo_tel, "El teléfono del apoderado")
+                            if e:
+                                errores_form.append(e)
+                            else:
+                                nuevos_datos["apoderado_telefono"] = formatear_celular_chileno(nuevo_apo_tel)
+                        if _cambio(nuevo_tel_emergencia, j_data.get("telefono_emergencia")):
+                            e = validar_celular_chileno(nuevo_tel_emergencia, "El teléfono de emergencia")
+                            if e:
+                                errores_form.append(e)
+                            else:
+                                nuevos_datos["telefono_emergencia"] = formatear_celular_chileno(nuevo_tel_emergencia)
+                        if nuevo_apo_correo.strip() and _cambio(nuevo_apo_correo, j_data.get("apoderado_correo")) \
+                                and not correo_valido(nuevo_apo_correo):
+                            errores_form.append("El correo del apoderado no es válido (ej: nombre@dominio.cl).")
+                        # El RUT del apoderado se valida en actualizar_jugador solo si cambió
+
                         if not all(str(c).strip() for c in campos_obligatorios):
                             st.error("Los campos marcados con * son obligatorios.", icon=":material/error:")
+                        elif errores_form:
+                            for e in errores_form:
+                                st.error(e, icon=":material/error:")
                         elif actualizar_jugador(j_data["id"], nuevos_datos):
                             st.session_state.msg_jugador_exito = f"Datos de {nuevo_nombre} actualizados correctamente."
                             obtener_jugadores.clear()
@@ -484,7 +551,9 @@ def render_plantillas() -> None:
                             obtener_jugadores.clear()
                             st.rerun()
                             
-                    if btn_activar:
+                    if btn_activar and not isinstance(nueva_categoria, dict):
+                        st.error("Elige la categoría a la que vuelve el jugador antes de restaurarlo.", icon=":material/error:")
+                    elif btn_activar:
                         if activar_jugador(j_data["id"], nueva_categoria["id"] if isinstance(nueva_categoria, dict) else None):
                             st.session_state.msg_jugador_exito = f"Jugador {j_data['nombre']} ha sido restaurado exitosamente."
                             obtener_jugadores.clear()

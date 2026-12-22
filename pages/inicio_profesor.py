@@ -20,7 +20,7 @@ from backend.database import (
     obtener_jugadores,
     obtener_mi_asistencia_profesor,
 )
-from backend.utils import MESES
+from backend.utils import MESES, hoy_chile
 
 _DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 _DIAS_CORTO = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
@@ -649,7 +649,7 @@ def render_inicio_profesor() -> None:
 
     pid = user.get("id")
     nombre = user.get("nombre", "Profesor")
-    hoy = date.today()
+    hoy = hoy_chile()
     dia_hoy_idx = hoy.isoweekday()  # 1=Lunes .. 7=Domingo
     fecha_kicker = f"{_DIAS_SEMANA[dia_hoy_idx - 1]} {hoy.day} de {MESES[hoy.month - 1]}"
 

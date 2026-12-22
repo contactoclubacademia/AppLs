@@ -21,15 +21,17 @@ import json
 import logging
 import re
 from datetime import date, datetime, timezone
+from backend.utils import hoy_chile
 from html import escape as html_escape
 from typing import Optional
 
 import streamlit as st
 
-from backend.cobros import asegurar_cargo_matricula
+from backend.cobros import asegurar_cargo_matricula, asegurar_cargo_mensualidad
 from backend.database import (
     _apoderado_tiene_cuenta,
     _bucket_config,
+    _cobros_por_reactivacion,
     _get_admin_client,
     construir_link_invitacion,
     construir_link_wsp,
@@ -40,7 +42,13 @@ from backend.database import (
     obtener_plantilla_wsp_db,
 )
 from backend.email_utils import enviar_correo, obtener_config_smtp
-from backend.utils import validar_rut
+from backend.utils import (
+    correo_valido,
+    formatear_celular_chileno,
+    validar_celular_chileno,
+    validar_nombre_completo,
+    validar_rut,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -146,8 +154,8 @@ def crear_solicitud_inscripcion(datos: dict) -> dict:
     apo_rut = normalizar_rut(datos.get("apoderado_rut", ""))
     apo_nombre = _limpiar_espacios(datos.get("apoderado_nombre") or "")
     apo_correo = (datos.get("apoderado_correo") or "").strip().lower()
-    apo_tel = normalizar_telefono(datos.get("apoderado_telefono") or "")
-    tel_emerg = normalizar_telefono(datos.get("telefono_emergencia") or "")
+    apo_tel_raw = datos.get("apoderado_telefono") or ""
+    tel_emerg_raw = datos.get("telefono_emergencia") or ""
     comentarios = _limpiar_espacios(datos.get("comentarios") or "")
     privacidad = bool(datos.get("privacidad_aceptada"))
     jugadores_raw = datos.get("jugadores") or []
@@ -155,14 +163,19 @@ def crear_solicitud_inscripcion(datos: dict) -> dict:
     # 1. Validaciones de apoderado
     if not validar_rut(apo_rut):
         return {"ok": False, "motivo": "rut_apoderado", "mensaje": "El RUT del apoderado no es válido (ej: 12345678-9)."}
-    if len(apo_nombre) < 3:
-        return {"ok": False, "motivo": "nombre_apoderado", "mensaje": "Ingresa el nombre completo del apoderado."}
-    if not _EMAIL_RE.match(apo_correo):
-        return {"ok": False, "motivo": "correo", "mensaje": "Ingresa un correo electrónico válido."}
-    if len(re.sub(r"\D", "", apo_tel)) < 8:
-        return {"ok": False, "motivo": "telefono", "mensaje": "Ingresa un teléfono de contacto válido (al menos 8 dígitos)."}
-    if len(re.sub(r"\D", "", tel_emerg)) < 8:
-        return {"ok": False, "motivo": "emergencia", "mensaje": "Ingresa un teléfono de emergencia válido (al menos 8 dígitos)."}
+    err_nom_apo = validar_nombre_completo(apo_nombre, "El nombre del apoderado")
+    if err_nom_apo:
+        return {"ok": False, "motivo": "nombre_apoderado", "mensaje": err_nom_apo}
+    if not correo_valido(apo_correo):
+        return {"ok": False, "motivo": "correo", "mensaje": "Ingresa un correo electrónico válido (ej: nombre@dominio.cl)."}
+    err_tel = validar_celular_chileno(apo_tel_raw, "El teléfono de contacto")
+    if err_tel:
+        return {"ok": False, "motivo": "telefono", "mensaje": err_tel}
+    err_emerg = validar_celular_chileno(tel_emerg_raw, "El teléfono de emergencia")
+    if err_emerg:
+        return {"ok": False, "motivo": "emergencia", "mensaje": err_emerg}
+    apo_tel = formatear_celular_chileno(apo_tel_raw)
+    tel_emerg = formatear_celular_chileno(tel_emerg_raw)
     if not privacidad:
         return {"ok": False, "motivo": "privacidad", "mensaje": "Debes aceptar la Política de Privacidad para enviar la inscripción."}
 
@@ -176,7 +189,7 @@ def crear_solicitud_inscripcion(datos: dict) -> dict:
 
     jugadores_limpios: list[dict] = []
     ruts_vistos: set[str] = set()
-    anio_actual = date.today().year
+    anio_actual = hoy_chile().year
 
     for idx, j in enumerate(jugadores_raw, start=1):
         j_rut = normalizar_rut(j.get("rut", ""))
@@ -189,11 +202,12 @@ def crear_solicitud_inscripcion(datos: dict) -> dict:
             return {"ok": False, "motivo": "rut_igual", "mensaje": f"El RUT del alumno #{idx} no puede ser igual al del apoderado."}
         if j_rut in ruts_vistos:
             return {"ok": False, "motivo": "rut_duplicado_form", "mensaje": f"El RUT {j_rut} está repetido entre los alumnos del formulario."}
-        if len(j_nom) < 3:
-            return {"ok": False, "motivo": "nombre_jugador", "mensaje": f"Ingresa el nombre completo del alumno #{idx}."}
+        err_nom_j = validar_nombre_completo(j_nom, f"El nombre del alumno #{idx}")
+        if err_nom_j:
+            return {"ok": False, "motivo": "nombre_jugador", "mensaje": err_nom_j}
         try:
             dt_nac = datetime.strptime(j_fnac, "%Y-%m-%d").date()
-            if not (2004 <= dt_nac.year <= anio_actual):
+            if not (2004 <= dt_nac.year <= anio_actual) or dt_nac > hoy_chile():
                 return {"ok": False, "motivo": "fecha_nac", "mensaje": f"Revisa la fecha de nacimiento del alumno #{idx}."}
         except ValueError:
             return {"ok": False, "motivo": "fecha_nac", "mensaje": f"La fecha de nacimiento del alumno #{idx} no es válida."}
@@ -445,8 +459,22 @@ def aprobar_solicitud_inscripcion(
     apo_tel = (datos_apoderado.get("telefono") or "").strip()
     tel_emerg = (datos_apoderado.get("telefono_emergencia") or "").strip()
 
-    if not validar_rut(apo_rut) or not apo_nombre:
-        return {"ok": False, "mensaje": "Revisa el RUT y nombre del apoderado."}
+    if not validar_rut(apo_rut):
+        return {"ok": False, "mensaje": "Revisa el RUT del apoderado."}
+    err_nom_apo = validar_nombre_completo(apo_nombre, "El nombre del apoderado")
+    if err_nom_apo:
+        return {"ok": False, "mensaje": err_nom_apo}
+    if apo_correo and not correo_valido(apo_correo):
+        return {"ok": False, "mensaje": "El correo del apoderado no es válido."}
+    err_tel = validar_celular_chileno(apo_tel, "El teléfono del apoderado")
+    if err_tel:
+        return {"ok": False, "mensaje": err_tel}
+    if tel_emerg:
+        err_emerg = validar_celular_chileno(tel_emerg, "El teléfono de emergencia")
+        if err_emerg:
+            return {"ok": False, "mensaje": err_emerg}
+    apo_tel = formatear_celular_chileno(apo_tel)
+    tel_emerg = formatear_celular_chileno(tel_emerg) if tel_emerg else ""
     if not jugadores_con_categoria:
         return {"ok": False, "mensaje": "Debe haber al menos un alumno para aprobar."}
 
@@ -455,6 +483,9 @@ def aprobar_solicitud_inscripcion(
             return {"ok": False, "mensaje": f"Debes asignar una categoría a {j.get('nombre', 'cada alumno')}."}
         if not validar_rut(normalizar_rut(j.get("rut", ""))):
             return {"ok": False, "mensaje": f"El RUT de {j.get('nombre', 'un alumno')} no es válido."}
+        err_nom_j = validar_nombre_completo(j.get("nombre", ""), "El nombre del alumno")
+        if err_nom_j:
+            return {"ok": False, "mensaje": f"{err_nom_j} ({j.get('nombre') or 'sin nombre'})"}
 
     # 3. Upsert apoderado en dim_apoderado (si ya existe por RUT, actualiza datos sin perder usuario_id)
     try:
@@ -494,13 +525,17 @@ def aprobar_solicitud_inscripcion(
             j_nom = (j.get("nombre") or "").strip()
             if j_rut in ruts_ya_en_bd:
                 # Si el jugador ya existía (ej. inactivo), actualizarlo y reactivarlo
-                sb.table("dim_jugador").update({
+                res_react = sb.table("dim_jugador").update({
                     "nombre": j_nom,
                     "fecha_nacimiento": j["fecha_nacimiento"],
                     "categoria_id": j["categoria_id"],
                     "apoderado_id": apoderado_id,
                     "estado": "Activo",
                 }).eq("rut", j_rut).execute()
+                # Vuelve a cobrarse: restituye lo anulado por su baja, asegura la
+                # matrícula de la temporada y su mensualidad del mes en curso.
+                for fila_react in (res_react.data or []):
+                    _cobros_por_reactivacion(fila_react["id"])
             else:
                 res_jug = sb.table("dim_jugador").insert({
                     "rut": j_rut,
@@ -513,8 +548,10 @@ def aprobar_solicitud_inscripcion(
                 if res_jug.data:
                     try:
                         asegurar_cargo_matricula(res_jug.data[0]["id"])
+                        # Si el mes en curso ya se emitió para los demás, también su mensualidad
+                        asegurar_cargo_mensualidad(res_jug.data[0]["id"])
                     except Exception as e_mat:
-                        logger.warning(f"No se pudo generar cargo de matrícula para {j_nom}: {e_mat}")
+                        logger.warning(f"No se pudo generar los cargos de {j_nom}: {e_mat}")
             nombres_insertados.append(j_nom)
 
         # 5. Marcar solicitud como Aprobada
