@@ -40,6 +40,7 @@ import streamlit.components.v1 as components
 from html import escape as html_escape
 
 from backend.database import autenticar_usuario
+from backend.utils import MODULOS_PROFESOR
 from backend.notificaciones import (
     contar_no_leidas,
     marcar_todas_leidas,
@@ -156,80 +157,14 @@ def _route(seleccion: str) -> None:
 def _render_notificaciones_sidebar() -> None:
     """Muestra el panel de notificaciones en el sidebar para el administrador."""
     from backend.notificaciones import marcar_leida
+    from ui.notificaciones import render_panel_notificaciones
 
-    n_no_leidas = 0
     try:
         n_no_leidas = contar_no_leidas()
+        notifs = obtener_notificaciones()
     except Exception:
         return
-
-    badge = f"  **({n_no_leidas})**" if n_no_leidas else ""
-    label = f":material/notifications_active: Notificaciones{badge}" if n_no_leidas else ":material/notifications: Notificaciones"
-
-    with st.expander(label, expanded=False):
-        if n_no_leidas > 0:
-            if st.button(":material/done_all: Marcar todas leídas", use_container_width=True, key="btn_marcar_todas"):
-                marcar_todas_leidas()
-                st.rerun()
-
-        notifs = obtener_notificaciones()
-        if not notifs:
-            st.caption("Sin notificaciones nuevas.")
-        else:
-            for n in notifs[:15]:
-                leida = n.get("leida", False)
-                titulo = n.get("titulo", "")
-                mensaje = n.get("mensaje", "")
-                created = n.get("created_at", "")
-                hace = ""
-                if created:
-                    try:
-                        from datetime import datetime
-                        dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-                        hace = _tiempo_relativo(dt)
-                    except Exception:
-                        pass
-
-                indicador = "🔴 " if not leida else ""
-                peso = "600" if not leida else "400"
-                st.markdown(
-                    f'<div style="padding:5px 0;border-bottom:1px solid #333;{"opacity:0.55;" if leida else ""}">'
-                    f'<span style="font-size:12px;font-weight:{peso};">'
-                    f'{indicador}{titulo}</span>'
-                    f'<br><span style="font-size:11px;color:#999;">{mensaje}</span>'
-                    f'<br><span style="font-size:10px;color:#666;">{hace}</span>'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
-                if not leida:
-                    if st.button("Leída", key=f"ml_{n['id']}", type="tertiary"):
-                        marcar_leida(n["id"])
-                        st.rerun()
-
-
-def _tiempo_relativo(dt) -> str:
-    """Convierte un datetime a texto relativo (hace X minutos/horas/días)."""
-    from datetime import datetime, timezone
-    ahora = datetime.now(timezone.utc)
-    if dt.tzinfo is None:
-        from datetime import timezone as tz
-        dt = dt.replace(tzinfo=tz.utc)
-    diff = ahora - dt
-    segundos = int(diff.total_seconds())
-    if segundos < 60:
-        return "hace un momento"
-    minutos = segundos // 60
-    if minutos < 60:
-        return f"hace {minutos} min"
-    horas = minutos // 60
-    if horas < 24:
-        return f"hace {horas}h"
-    dias = horas // 24
-    if dias == 1:
-        return "ayer"
-    if dias < 30:
-        return f"hace {dias} días"
-    return dt.strftime("%d/%m/%Y")
+    render_panel_notificaciones(notifs, n_no_leidas, marcar_leida, marcar_todas_leidas)
 
 
 def render_sidebar() -> str:
@@ -267,7 +202,15 @@ def render_sidebar() -> str:
             opciones = ["Portal Apoderado"]
         else:
             opciones = list(opciones_disponibles)
-            if not opciones:
+            if rol == "Profesor":
+                # La base de datos (RLS) solo deja operar al Profesor en
+                # asistencia: se descartan permisos antiguos que apuntaban a
+                # módulos solo-admin (mostrarían pantallas sin datos/errores).
+                opciones = [o for o in opciones if o in MODULOS_PROFESOR]
+            # Fallback solo para roles sin módulos fijos: al Profesor se le
+            # agregan siempre Inicio y Mi QR, y darle "Control de Asistencia"
+            # sin el permiso mostraba una pantalla de "No tienes permisos".
+            if not opciones and rol != "Profesor":
                 opciones = ["Control de Asistencia"] # Fallback
             if rol == "Profesor":
                 if "Inicio" not in opciones:
@@ -308,7 +251,8 @@ def render_sidebar() -> str:
         seleccion = st.radio(
             "Navegación",
             opciones,
-            format_func=lambda x: f"{iconos_nav.get(x, '')}\u00A0\u00A0{x}",
+            # "Categorias" es la clave guardada en los permisos: se muestra con tilde
+            format_func=lambda x: f"{iconos_nav.get(x, '')}\u00A0\u00A0{ {'Categorias': 'Categorías'}.get(x, x) }",
             label_visibility="collapsed",
             # Por defecto st.radio usa width="content": el recuadro del menu
             # encogia al ancho del texto y toda la holgura quedaba a la
@@ -354,6 +298,34 @@ def render_sidebar() -> str:
             st.rerun()
 
     return st.session_state.current_page
+
+
+def _emitir_cargos_mes_en_curso() -> None:
+    """Emite la mensualidad del mes actual a los activos, una vez por sesión.
+
+    Evita depender de que alguien se acuerde de apretar "Generar cargos" cada
+    mes. Es idempotente (UNIQUE en fact_cargos), así que repetirla no duplica;
+    la marca de sesión solo ahorra consultas. Cualquier error se ignora: no
+    debe impedir entrar al sistema (el admin puede emitir manualmente en Pagos).
+    """
+    user = st.session_state.get("user") or {}
+    if user.get("rol") != "Administrador":
+        return
+    try:
+        from backend.utils import hoy_chile
+        hoy = hoy_chile()
+        from backend.cobros import generar_cargos_mes, obtener_dia_cobro
+        # Antes del día de cobro configurado, el mes todavía no se emite.
+        if hoy.day < obtener_dia_cobro():
+            return
+        marca = (user.get("id"), hoy.year, hoy.month)
+        if st.session_state.get("_cargos_mes_emitidos") == marca:
+            return
+        # Se marca antes de ejecutar: si falla, no reintenta en cada rerun.
+        st.session_state["_cargos_mes_emitidos"] = marca
+        generar_cargos_mes(hoy.year, hoy.month, silencioso=True)
+    except Exception:
+        pass
 
 
 def main() -> None:
@@ -428,6 +400,9 @@ def main() -> None:
             st.session_state["_cookie_nonce"] = nonce
             aplicar_ops_cookies(construir_ops_limpiar_sesion(), nonce=nonce)
         return
+
+    # Emisión automática de la mensualidad del mes en curso (solo Administrador)
+    _emitir_cargos_mes_en_curso()
 
     # Renderizar topbar con info de usuario
     _render_topbar()

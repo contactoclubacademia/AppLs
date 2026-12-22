@@ -190,38 +190,175 @@ def inject_css() -> None:
         .sidebar-spacer { margin-top: 30px; }
         .sidebar-footer-note { font-size: 11px; color: #7A7A7A; text-align: center; margin-top: 10px; }
 
-        /* ==================== NOTIFICACIONES (sidebar expander) ==================== */
-        [data-testid="stSidebar"] [data-testid="stExpander"] {
-            background: #222 !important;
-            border: 1px solid #333 !important;
-            border-radius: 10px !important;
+        /* ==================== NOTIFICACIONES (panel del sidebar) ====================
+           Todo cuelga de .st-key-panel_notif (la key del expander en
+           ui/notificaciones.py), así no afecta a otros expanders. */
+        .st-key-panel_notif {
+            background: #1E1E1E !important;
+            border: 1px solid #2E2E2E !important;
+            border-radius: 12px !important;
             margin-bottom: 12px !important;
+            overflow: hidden;
+            transition: border-color .15s ease;
         }
-        [data-testid="stSidebar"] [data-testid="stExpander"] summary {
-            padding: 8px 12px !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stExpander"] summary p {
-            font-size: 13px !important;
-            font-weight: 500 !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stExpander"]:hover {
-            border-color: #C8102E !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stExpanderDetails"] {
-            max-height: 380px;
-            overflow-y: auto;
-            padding: 4px 10px 10px 10px !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stExpanderDetails"] button {
+        .st-key-panel_notif:hover { border-color: #3D3D3D !important; }
+        .st-key-panel_notif details,
+        .st-key-panel_notif details[open] {
             background: transparent !important;
-            border: 1px solid #444 !important;
-            border-radius: 6px !important;
+            border: none !important;
+        }
+        .st-key-panel_notif summary,
+        .st-key-panel_notif details[open] > summary,
+        .st-key-panel_notif summary:hover,
+        .st-key-panel_notif summary:focus,
+        .st-key-panel_notif summary:focus-visible,
+        .st-key-panel_notif summary:active {
+            padding: 10px 14px !important;
+            background: transparent !important;
+            color: #F5F5F5 !important;
+            outline: none !important;
+            box-shadow: none !important;
+        }
+        .st-key-panel_notif details[open] > summary {
+            border-bottom: 1px solid #2E2E2E !important;
+        }
+        .st-key-panel_notif summary p {
+            font-size: 13.5px !important;
+            font-weight: 600 !important;
+            color: #F5F5F5 !important;
+        }
+        .st-key-panel_notif summary [data-testid="stIconMaterial"] {
+            font-size: 19px !important;
+            color: #F5F5F5 !important;
+        }
+        .st-key-panel_notif summary svg { fill: #A3A3A3 !important; color: #A3A3A3 !important; }
+        /* Contador rojo sólido en vez del badge suave por defecto */
+        .st-key-panel_notif summary p span:has(> span),
+        .st-key-panel_notif summary p > span[class] {
+            background: #C8102E !important;
+            color: #FFFFFF !important;
             font-size: 11px !important;
-            padding: 2px 8px !important;
+            font-weight: 700 !important;
+            padding: 1px 7px !important;
+            border-radius: 999px !important;
+            margin-left: 6px !important;
+            line-height: 1.5 !important;
         }
-        [data-testid="stSidebar"] [data-testid="stExpanderDetails"] button:hover {
-            border-color: #C8102E !important;
+        .st-key-panel_notif summary p span * { color: #FFFFFF !important; }
+        .st-key-panel_notif [data-testid="stExpanderDetails"] {
+            max-height: 430px;
+            overflow-y: auto;
+            padding: 8px 10px 12px 10px !important;
+            scrollbar-width: thin;
+            scrollbar-color: #3A3A3A transparent;
         }
+
+        /* Cabecera: "3 sin leer" + "Marcar todas" */
+        .st-key-notif_cabecera {
+            justify-content: space-between !important;
+            align-items: center !important;
+            padding: 0 2px 2px 2px;
+        }
+        .st-key-notif_cabecera > div { width: auto !important; margin: 0 !important; }
+        .st-key-notif_cabecera [data-testid="stMarkdownContainer"],
+        .st-key-notif_cabecera [data-testid="stMarkdownContainer"] p { margin: 0 !important; line-height: 1 !important; }
+        .ntf-resumen { font-size: 11.5px; font-weight: 600; color: #9A9A9A; letter-spacing: .2px; }
+        .st-key-notif_cabecera button {
+            padding: 2px 6px !important;
+            min-height: 0 !important;
+        }
+        .st-key-notif_cabecera button p,
+        .st-key-notif_cabecera button [data-testid="stIconMaterial"] {
+            font-size: 11.5px !important;
+            font-weight: 600 !important;
+            color: #E25563 !important;
+        }
+        .st-key-notif_cabecera button:hover p,
+        .st-key-notif_cabecera button:hover [data-testid="stIconMaterial"] { color: #FF6B78 !important; }
+
+        /* Separador por día */
+        .ntf-grupo {
+            font-size: 10px; font-weight: 700; letter-spacing: 1px;
+            text-transform: uppercase; color: #6E6E6E;
+            margin: 4px 2px 0 2px;
+        }
+
+        /* Fila: tarjeta + botón "marcar leída" */
+        [class*="st-key-ntf_fila_"] { flex-wrap: nowrap !important; gap: 4px !important; }
+        [class*="st-key-ntf_fila_"] > div:first-child { min-width: 0; flex: 1 1 auto !important; }
+        [class*="st-key-ntf_fila_"] [data-testid="stMarkdownContainer"] > div:first-child { margin: 0 !important; }
+        [class*="st-key-ntf_fila_"] button {
+            width: 28px !important; height: 28px !important;
+            min-height: 0 !important; padding: 0 !important;
+            border-radius: 8px !important;
+            border: 1px solid transparent !important;
+            background: transparent !important;
+        }
+        [class*="st-key-ntf_fila_"] button [data-testid="stIconMaterial"] {
+            font-size: 17px !important; color: #7A7A7A !important;
+        }
+        [class*="st-key-ntf_fila_"] button:hover {
+            background: rgba(34, 197, 94, .12) !important;
+            border-color: rgba(34, 197, 94, .35) !important;
+        }
+        [class*="st-key-ntf_fila_"] button:hover [data-testid="stIconMaterial"] { color: #4ADE80 !important; }
+
+        .ntf-card {
+            display: flex; gap: 10px; align-items: flex-start;
+            padding: 9px 10px; border-radius: 10px;
+            background: #252525; border: 1px solid #2F2F2F;
+            position: relative;
+        }
+        .ntf-card.ntf-nueva {
+            background: #2A2A2A; border-color: #383838;
+            box-shadow: inset 3px 0 0 var(--ntf-c);
+        }
+        .ntf-card.ntf-leida { background: transparent; border-color: transparent; }
+        .ntf-card.ntf-leida .ntf-titulo { color: #B0B0B0 !important; font-weight: 500; }
+        .ntf-card.ntf-leida .ntf-msg { color: #767676 !important; }
+        .ntf-card.ntf-leida .ntf-ico { opacity: .55; }
+
+        .ntf-azul    { --ntf-c: #3B82F6; --ntf-bg: rgba(59,130,246,.16); }
+        .ntf-ambar   { --ntf-c: #F59E0B; --ntf-bg: rgba(245,158,11,.16); }
+        .ntf-verde   { --ntf-c: #22C55E; --ntf-bg: rgba(34,197,94,.16); }
+        .ntf-violeta { --ntf-c: #A78BFA; --ntf-bg: rgba(167,139,250,.16); }
+        .ntf-rojo    { --ntf-c: #F43F5E; --ntf-bg: rgba(244,63,94,.16); }
+        .ntf-gris    { --ntf-c: #A3A3A3; --ntf-bg: rgba(163,163,163,.14); }
+
+        .ntf-ico {
+            flex: 0 0 30px; width: 30px; height: 30px; border-radius: 9px;
+            display: flex; align-items: center; justify-content: center;
+            background: var(--ntf-bg);
+        }
+        .ntf-ico svg { width: 17px; height: 17px; fill: var(--ntf-c) !important; }
+        .ntf-body { flex: 1 1 auto; min-width: 0; line-height: 1.35; }
+        .ntf-meta { display: flex; align-items: center; gap: 6px; margin-bottom: 1px; }
+        .ntf-tipo {
+            font-size: 9.5px; font-weight: 700; letter-spacing: .6px;
+            text-transform: uppercase; color: var(--ntf-c) !important;
+        }
+        .ntf-hora { font-size: 10.5px; color: #7A7A7A !important; margin-left: auto; white-space: nowrap; }
+        .ntf-titulo {
+            font-size: 12.5px; font-weight: 600; color: #F2F2F2 !important;
+            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+            overflow: hidden; overflow-wrap: anywhere;
+        }
+        .ntf-msg {
+            font-size: 11.5px; color: #A0A0A0 !important; margin-top: 1px;
+            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
+        .ntf-vacio { text-align: center; padding: 18px 8px 10px 8px; }
+        .ntf-vacio-ico {
+            width: 40px; height: 40px; margin: 0 auto 8px auto; border-radius: 50%;
+            display: flex; align-items: center; justify-content: center;
+            background: rgba(34,197,94,.14);
+        }
+        .ntf-vacio-ico svg { width: 22px; height: 22px; fill: #4ADE80 !important; }
+        .ntf-vacio-titulo { font-size: 13px; font-weight: 600; color: #F2F2F2 !important; }
+        .ntf-vacio-texto { font-size: 11.5px; color: #8A8A8A !important; margin-top: 2px; }
+        .ntf-pie { font-size: 10.5px; color: #6E6E6E !important; text-align: center; margin-top: 8px; }
 
         /* ==================== SIDEBAR NAV (st.radio como menú) ==================== */
         /* Ocultar el circulo del radio */
@@ -504,8 +641,11 @@ def inject_css() -> None:
         div[data-baseweb="select"] > div { border-radius: 8px; border: 1.5px solid #E2E4E8; }
 
         /* ==================== DATAFRAME / MÉTRICAS ==================== */
+        /* Sin overflow:hidden: la tabla es un canvas con scroll propio y el
+           recorte redondeado provocaba repintados rotos (filas en blanco o
+           cortadas) al subir/bajar con el mouse. */
         [data-testid="stDataFrame"] {
-            border-radius: 12px; overflow: hidden;
+            border-radius: 8px;
             border: 1px solid #E2E4E8; box-shadow: 0 2px 10px rgba(0,0,0,0.04);
         }
         [data-testid="stMetric"] {
