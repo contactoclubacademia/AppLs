@@ -403,6 +403,31 @@ def test_carga_masiva_con_matricula_pagada():
     assert not DB.t("fact_pagos")
 
 
+def test_guardar_jugador_rechaza_rut_invalido():
+    _reset()
+    DB.t("dim_categoria").append({"id": "C1", "nombre": "Sub-10"})
+    base = {"nombre": "Ana Pérez", "fecha_nacimiento": "2015-01-01", "categoria_id": "C1", "estado": "Activo",
+            "apoderado_nombre": "Luis Pérez", "apoderado_telefono": "+56 9 1111 1111",
+            "telefono_emergencia": "+56 9 2222 2222", "apoderado_correo": "luis@ejemplo.cl"}
+    # Dígito verificador malo en el jugador y luego en el apoderado: no se guarda nada
+    assert not database.guardar_jugador(dict(base, rut="11111111-2", apoderado_rut="5126663-3"))
+    assert not database.guardar_jugador(dict(base, rut="11111111-1", apoderado_rut="5126663-4"))
+    assert not DB.t("dim_jugador") and not DB.t("dim_apoderado")
+    # Con puntos y DV correcto sí se guarda, normalizado
+    assert database.guardar_jugador(dict(base, rut="11.111.111-1", apoderado_rut="5.126.663-3"))
+    assert [j["rut"] for j in DB.t("dim_jugador")] == ["11111111-1"]
+
+
+def test_eliminar_categoria_con_jugadores_activos_se_bloquea():
+    _reset()
+    DB.t("dim_categoria").extend([{"id": "C1", "nombre": "Sub-10"}, {"id": "C2", "nombre": "Sub-12"}])
+    _jug("J1", cat="C1")
+    _jug("J2", estado="Inactivo", cat="C2")
+    assert not database.eliminar_categoria("C1")          # tiene un activo
+    assert database.eliminar_categoria("C2")              # solo inactivos: se permite
+    assert [c["id"] for c in DB.t("dim_categoria")] == ["C1"]
+
+
 if __name__ == "__main__":
     fallas = 0
     for nombre, fn in list(globals().items()):

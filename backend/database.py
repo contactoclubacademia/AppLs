@@ -151,6 +151,15 @@ def _asegurar_fk_tiempo(fk_tiempo: int) -> None:
 
 def guardar_jugador(datos_completos: dict) -> bool:
     try:
+        # 0. El RUT se valida también aquí (dígito verificador), no solo en el
+        #    formulario: así ningún otro camino puede guardar un RUT inválido.
+        for clave, quien in (("rut", "del jugador"), ("apoderado_rut", "del apoderado")):
+            rut_ok = normalizar_rut_simple(str(datos_completos.get(clave) or ""))
+            if not validar_rut(rut_ok):
+                st.error(f"El RUT {quien} no es válido (revisa el dígito verificador).", icon=":material/error:")
+                return False
+            datos_completos[clave] = rut_ok
+
         # 1. Separar datos del apoderado
         apoderado_data = {
             "rut": datos_completos.pop("apoderado_rut"),
@@ -454,6 +463,16 @@ def mover_jugadores_activos_categoria(origen_id: str, destino_id: str) -> int:
 
 def eliminar_categoria(id: str) -> bool:
     try:
+        # Con jugadores activos no se borra: quedarían sin categoría y fuera de
+        # toda lista de asistencia. La pantalla ya lo impide; esto lo asegura.
+        activos = get_supabase().table("dim_jugador").select("id", count="exact") \
+            .eq("categoria_id", id).eq("estado", "Activo").limit(1).execute()
+        if (activos.count or 0) > 0:
+            st.error(
+                f"La categoría tiene {activos.count} jugador(es) activo(s): muévelos o dalos de baja antes de eliminarla.",
+                icon=":material/block:",
+            )
+            return False
         res = get_supabase().table("dim_categoria").delete().eq("id", id).execute()
         if not res.data:
             st.error("No se pudo eliminar la categoría.", icon=":material/error:")
