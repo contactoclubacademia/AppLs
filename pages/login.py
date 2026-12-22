@@ -981,6 +981,9 @@ def render_login() -> None:
                                     st.session_state["_sync_session_cookie"] = True
                                     st.session_state["_sesion_cerrada_manualmente"] = False
                                     st.rerun()
+                                elif st.session_state.pop("_login_cuenta_desactivada", False):
+                                    st.error("Tu cuenta está desactivada. Contacta al administrador de la academia.",
+                                             icon=":material/block:")
                                 else:
                                     estado["intentos"] += 1
                                     estado["ultimo_intento"] = ahora

@@ -11,6 +11,7 @@ la Administración revise, asigne categoría y apruebe su incorporación.
 from __future__ import annotations
 
 from datetime import date
+from backend.utils import hoy_chile
 from html import escape as html_escape
 
 import streamlit as st
@@ -21,7 +22,12 @@ from backend.inscripciones import (
     normalizar_rut,
     obtener_config_inscripcion,
 )
-from backend.utils import validar_rut
+from backend.utils import (
+    correo_valido,
+    validar_celular_chileno,
+    validar_nombre_completo,
+    validar_rut,
+)
 from pages.login import _fondo_data_uri, _logo_data_uri
 
 _SVG_ICONS = {
@@ -546,6 +552,10 @@ def render_inscripcion_publica() -> None:
             unsafe_allow_html=True,
         )
         apo_nombre = st.text_input("Nombre Completo *", placeholder="Ej: María González Pérez", key=f"insc_apo_nom_{ver}")
+        if apo_nombre.strip():
+            _err_nom = validar_nombre_completo(apo_nombre, "El nombre")
+            if _err_nom:
+                st.caption(f":red[{_err_nom}]")
         c1, c2 = st.columns(2)
         with c1:
             apo_rut = st.text_input("RUT del Apoderado *", placeholder="12345678-9", key=f"insc_apo_rut_{ver}")
@@ -553,12 +563,18 @@ def render_inscripcion_publica() -> None:
                 st.caption(":red[RUT inválido. Ejemplo: 12345678-9]")
         with c2:
             apo_correo = st.text_input("Correo Electrónico *", placeholder="tucorreo@ejemplo.com", key=f"insc_apo_mail_{ver}")
+            if apo_correo.strip() and not correo_valido(apo_correo):
+                st.caption(":red[Correo inválido. Ejemplo: nombre@dominio.cl]")
 
         c3, c4 = st.columns(2)
         with c3:
             apo_tel = st.text_input("Teléfono / WhatsApp *", placeholder="+56 9 1234 5678", key=f"insc_apo_tel_{ver}")
+            if apo_tel.strip() and validar_celular_chileno(apo_tel):
+                st.caption(":red[Debe ser un celular chileno: 9 dígitos que empiecen con 9]")
         with c4:
             tel_emerg = st.text_input("Teléfono de Emergencia *", placeholder="+56 9 8765 4321", key=f"insc_apo_emerg_{ver}")
+            if tel_emerg.strip() and validar_celular_chileno(tel_emerg):
+                st.caption(":red[Debe ser un celular chileno: 9 dígitos que empiecen con 9]")
 
         # Sección 2: Datos de los Alumnos (1..6 alumnos, filas limpias y balanceadas)
         st.markdown(
@@ -569,25 +585,37 @@ def render_inscripcion_publica() -> None:
         )
 
         jugadores_form: list[dict] = []
-        hoy = date.today()
+        hoy = hoy_chile()
         for i in range(num_hijos):
             with st.container(border=True):
                 st.markdown(f'<span class="insc-child-badge">Alumno #{i + 1}</span>', unsafe_allow_html=True)
                 j_nom = st.text_input("Nombre Completo *", placeholder="Ej: Mateo González Pérez", key=f"insc_j_nom_{ver}_{i}")
+                if j_nom.strip():
+                    _err_nom_j = validar_nombre_completo(j_nom, "El nombre")
+                    if _err_nom_j:
+                        st.caption(f":red[{_err_nom_j}]")
                 jc1, jc2 = st.columns(2)
                 with jc1:
                     j_rut = st.text_input("RUT del Alumno *", placeholder="21988505-9", key=f"insc_j_rut_{ver}_{i}")
                     if j_rut.strip() and not validar_rut(normalizar_rut(j_rut)):
                         st.caption(":red[RUT inválido. Ejemplo: 21988505-9]")
                 with jc2:
+                    # Vacía y sin min/max: antes partía en 01/01/2015 y, si se escribía
+                    # una fecha fuera de rango, Streamlit devolvía la anterior y se
+                    # enviaba 2015-01-01 sin aviso. El backend valida el rango.
                     j_fnac = st.date_input(
                         "Fecha de Nacimiento *",
-                        value=date(2015, 1, 1),
+                        value=None,
+                        # Sin limites explicitos Streamlit solo admite los ultimos 10 años
                         min_value=date(2004, 1, 1),
                         max_value=hoy,
                         format="DD/MM/YYYY",
                         key=f"insc_j_fnac_{ver}_{i}",
                     )
+                    if j_fnac and j_fnac > hoy:
+                        st.caption(":red[La fecha de nacimiento no puede ser futura.]")
+                    elif j_fnac and j_fnac.year < 2004:
+                        st.caption(":red[Revisa el año de nacimiento.]")
 
                 jugadores_form.append({
                     "rut": j_rut,

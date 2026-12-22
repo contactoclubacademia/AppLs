@@ -16,7 +16,9 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from backend.database import (
+    actualizar_cuenta,
     actualizar_usuario,
+    cambiar_estado_cuenta,
     construir_link_invitacion,
     construir_link_wsp,
     crear_usuario,
@@ -31,10 +33,26 @@ from backend.database import (
     obtener_jugadores,
     obtener_pagos,
     obtener_plantilla_wsp_db,
+    obtener_pagos_fecha_futura,
     obtener_usuarios,
     purgar_comprobantes_antiguos,
+    restablecer_clave_cuenta,
 )
 from backend.email_utils import enviar_correo, obtener_config_smtp, probar_conexion
+from backend.plantilla_excel import exportar_excel_corporativo
+from backend.recuperacion import validar_nueva_contrasena
+from backend.utils import (
+    fecha_hora_chile,
+    MODULOS_PROFESOR_CONFIGURABLES,
+    MODULOS_SOLO_ADMIN,
+    celular_chileno,
+    correo_valido,
+    formatear_celular_chileno,
+    normalizar_rut_simple,
+    validar_celular_chileno,
+    validar_nombre_completo,
+    validar_rut,
+)
 from backend.inscripciones import (
     aprobar_solicitud_inscripcion,
     contar_solicitudes_pendientes,
@@ -237,7 +255,7 @@ def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
         for pos, sol in enumerate(solicitudes_pag):
             sid = sol["id"]
             jugs = sol.get("jugadores") or []
-            fecha_crea = str(sol.get("creado_en") or "")[:16].replace("T", " ")
+            fecha_crea = fecha_hora_chile(sol.get("creado_en"))
             titulo = f"{sol.get('apoderado_nombre', 'Apoderado')} ({sol.get('apoderado_rut', '')}) · {len(jugs)} alumno(s) · {fecha_crea}"
 
             with st.expander(titulo, expanded=(pos == 0)):
@@ -343,7 +361,7 @@ def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
         for sol in solicitudes_pag:
             jugs_noms = ", ".join(j.get("nombre", "") for j in (sol.get("jugadores") or []))
             filas.append({
-                "Fecha": str(sol.get("creado_en") or "")[:16].replace("T", " "),
+                "Fecha": fecha_hora_chile(sol.get("creado_en")),
                 "Estado": sol.get("estado", ""),
                 "Apoderado": sol.get("apoderado_nombre", ""),
                 "RUT": sol.get("apoderado_rut", ""),
@@ -432,8 +450,252 @@ def _render_solicitudes_inscripcion(categorias: list[dict]) -> None:
             )
 
 
+def _render_editar_cuenta(usuarios: list[dict]) -> None:
+    """Edición de cuentas existentes: datos, rol, clave y activar/desactivar.
+
+    Permite arreglar sin programador cuentas antiguas (p. ej. administradores
+    sin nombre/teléfono) y reemplazar el "eliminar" por un simple bloqueo.
+    """
+    st.markdown("---")
+    st.subheader(":material/manage_accounts: Editar cuenta")
+    if not usuarios:
+        st.info("No hay cuentas para editar.")
+        return
+
+    mi_id = st.session_state.user.get("id")
+
+    # Las etiquetas y el orden de las opciones NO pueden cambiar mientras hay una
+    # cuenta elegida: si cambian (p. ej. aparece "(desactivada)" o se edita el
+    # nombre), Streamlit trata el selector como uno nuevo, lo vacía y el clic
+    # siguiente (Reactivar, Restablecer contraseña) se pierde. Se congelan en
+    # session_state y solo se refrescan cuando no hay nada elegido.
+    etiquetas = st.session_state.setdefault("_cuentas_etiquetas", {})
+    if not st.session_state.get("_cuenta_editar_id"):
+        etiquetas.clear()
+    for x in usuarios:
+        if x.get("id") and x["id"] not in etiquetas:
+            etiquetas[x["id"]] = f"{x.get('nombre') or 'Sin nombre'} · {x.get('correo', '')}"
+
+    def _fmt(uid):
+        return etiquetas.get(uid, uid)
+
+    # Sin cuenta preseleccionada: antes arrancaba en la PRIMERA cuenta y, si el
+    # selector perdía su estado en una recarga, una acción (p. ej. restablecer
+    # contraseña) se aplicaba a otra cuenta. La elección se guarda aparte para
+    # sobrevivir recargas y cambios de página.
+    ids = sorted((x["id"] for x in usuarios if "id" in x), key=lambda i: etiquetas.get(i, i).lower())
+    elegido = st.session_state.get("_cuenta_editar_id")
+    idx = ids.index(elegido) if elegido in ids else None
+
+    def _al_elegir():
+        st.session_state["_cuenta_editar_id"] = st.session_state.get("edit_cuenta_sel")
+
+    uid_sel = st.selectbox(
+        "Cuenta a editar",
+        ids,
+        index=idx,
+        format_func=_fmt,
+        placeholder="Elige la cuenta que quieres editar…",
+        key="edit_cuenta_sel",
+        on_change=_al_elegir,
+    )
+    u = next((x for x in usuarios if x.get("id") == uid_sel), None)
+    if not u:
+        return
+    st.session_state["_cuenta_editar_id"] = uid_sel
+    etiqueta_cta = f"{u.get('nombre') or 'Sin nombre'} ({u.get('correo', '')})"
+    estado_cta = " · :red[**desactivada**]" if u.get("desactivada") else " · activa"
+    st.info(f"Editando: **{etiqueta_cta}** · {u.get('rol', '')}{estado_cta}", icon=":material/person:")
+    es_yo = uid_sel == mi_id
+
+    c_datos, c_clave = st.columns(2)
+
+    with c_datos:
+        with st.form(f"form_editar_cuenta_{uid_sel}"):
+            st.markdown("#### Datos y rol")
+            e_nombre = st.text_input("Nombre completo *", value=u.get("nombre") or "")
+            e_tel = st.text_input("Teléfono *", value=u.get("telefono") or "", placeholder="+56 9 1234 5678")
+            roles = ["Profesor", "Administrador"]
+            rol_actual = u.get("rol") if u.get("rol") in roles else "Profesor"
+            e_rol = st.selectbox(
+                "Rol *", roles, index=roles.index(rol_actual), disabled=es_yo,
+                help="No puedes cambiar tu propio rol." if es_yo else None,
+            )
+            if es_yo:
+                e_rol = "Administrador"
+            guardar_cta = st.form_submit_button("Guardar cambios", type="primary", width="stretch")
+            if guardar_cta:
+                # Solo se exige formato válido en lo que se cambió: así se pueden
+                # editar cuentas antiguas sin obligar a corregir todo de una vez.
+                err = None
+                if not e_nombre.strip() or not e_tel.strip():
+                    err = "Nombre y teléfono son obligatorios."
+                elif " ".join(e_nombre.split()) != (u.get("nombre") or ""):
+                    err = validar_nombre_completo(e_nombre, "El nombre")
+                if not err and e_tel.strip() != (u.get("telefono") or "").strip():
+                    err = validar_celular_chileno(e_tel, "El teléfono")
+                if err:
+                    st.error(err, icon=":material/error:")
+                else:
+                    tel_final = e_tel.strip()
+                    if celular_chileno(tel_final):
+                        tel_final = formatear_celular_chileno(tel_final)
+                    if actualizar_cuenta(uid_sel, " ".join(e_nombre.split()), tel_final, e_rol):
+                        st.session_state.msg_admin = "Cuenta actualizada."
+                        st.rerun()
+
+    with c_clave:
+        with st.form(f"form_clave_cuenta_{uid_sel}", clear_on_submit=True):
+            st.markdown("#### Restablecer contraseña")
+            c1 = st.text_input("Nueva contraseña", type="password", key=f"cta_pw1_{uid_sel}",
+                               placeholder="Mínimo 8 caracteres, con letras y números")
+            c2 = st.text_input("Confirmar contraseña", type="password", key=f"cta_pw2_{uid_sel}")
+            st.caption(f"Se aplicará a: **{etiqueta_cta}**")
+            if st.form_submit_button("Restablecer contraseña", width="stretch"):
+                # Sin strip: los espacios forman parte de la contraseña.
+                err_pw = validar_nueva_contrasena(c1, c2)
+                if err_pw:
+                    st.error(err_pw, icon=":material/error:")
+                elif restablecer_clave_cuenta(uid_sel, c1):
+                    st.session_state.msg_admin = f"Contraseña de {u.get('nombre') or 'la cuenta'} restablecida."
+                    st.rerun()
+
+        st.markdown("#### Acceso")
+        if es_yo:
+            st.caption("No puedes desactivar tu propia cuenta.")
+        elif u.get("desactivada"):
+            st.warning("Esta cuenta está desactivada: no puede iniciar sesión.", icon=":material/block:")
+            if st.button("Reactivar cuenta", key=f"btn_reactivar_{uid_sel}", type="primary", width="stretch"):
+                if cambiar_estado_cuenta(uid_sel, desactivar=False):
+                    st.session_state.msg_admin = "Cuenta reactivada."
+                    st.rerun()
+        else:
+            st.caption("Desactivar bloquea el ingreso sin borrar la cuenta ni su historial (se puede revertir).")
+            if st.button(f"Desactivar a {u.get('nombre') or u.get('correo', 'esta cuenta')}", key=f"btn_desactivar_{uid_sel}", width="stretch"):
+                if cambiar_estado_cuenta(uid_sel, desactivar=True):
+                    st.session_state.msg_admin = "Cuenta desactivada."
+                    st.rerun()
+
+
+def _rut_valido_normalizado(rut) -> bool:
+    return validar_rut(normalizar_rut_simple(rut))
+
+
+def _bloque_calidad(titulo: str, df: pd.DataFrame, clave: str, ayuda: str = "") -> None:
+    """Muestra una lista de datos a corregir con su contador y descarga a Excel."""
+    n = len(df)
+    icono = ":material/check_circle:" if n == 0 else ":material/warning:"
+    with st.expander(f"{icono} {titulo} ({n})", expanded=False):
+        if ayuda:
+            st.caption(ayuda)
+        if n == 0:
+            st.success("Sin problemas en esta lista.", icon=":material/check_circle:")
+            return
+        st.dataframe(df, hide_index=True, width="stretch")
+        st.download_button(
+            "Descargar en Excel",
+            data=exportar_excel_corporativo({titulo[:31]: df}, titulo=titulo),
+            file_name=f"datos_a_corregir_{clave}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            icon=":material/download:",
+            key=f"dl_calidad_{clave}",
+        )
+
+
+def _render_calidad_datos() -> None:
+    """Informe "Datos a corregir": detecta datos mal digitados en toda la base."""
+    st.subheader(":material/fact_check: Datos a corregir")
+    st.write(
+        "Lista los registros con datos que probablemente están mal digitados "
+        "(RUT con dígito verificador incorrecto, teléfonos o correos inválidos, etc.). "
+        "Corrígelos desde Plantillas o desde esta misma sección de Administración."
+    )
+    if st.button("Actualizar informe", icon=":material/refresh:", key="btn_refrescar_calidad"):
+        obtener_jugadores.clear()
+        obtener_apoderados_con_estado.clear()
+        obtener_usuarios.clear()
+        obtener_pagos_fecha_futura.clear()
+        st.rerun()
+
+    with st.spinner("Revisando los datos..."):
+        jugadores = [j for j in obtener_jugadores() if "BORRADO" not in str(j.get("rut") or "").upper()]
+        apoderados = [a for a in obtener_apoderados_con_estado() if "BORRADO" not in str(a.get("rut") or "").upper()]
+        cuentas = [u for u in obtener_usuarios() if u.get("rol") != "Apoderado"]
+        pagos_futuros = obtener_pagos_fecha_futura()
+
+    # 1) RUT de jugadores
+    filas = [
+        {"Jugador": j.get("nombre"), "RUT": j.get("rut"), "Estado": j.get("estado"),
+         "Categoría": j.get("categoria"), "Apoderado": j.get("apoderado_nombre")}
+        for j in jugadores if not _rut_valido_normalizado(j.get("rut"))
+    ]
+    _bloque_calidad(
+        "Jugadores con RUT inválido", pd.DataFrame(filas), "rut_jugadores",
+        "El dígito verificador no corresponde al número. Se corrige en Plantillas → editar jugador.",
+    )
+
+    # 2) RUT de apoderados
+    filas = [
+        {"Apoderado": a.get("nombre"), "RUT": a.get("rut"), "Teléfono": a.get("telefono"),
+         "Jugadores activos": ", ".join(a.get("jugadores_activos") or [])}
+        for a in apoderados if not _rut_valido_normalizado(a.get("rut"))
+    ]
+    _bloque_calidad("Apoderados con RUT inválido", pd.DataFrame(filas), "rut_apoderados")
+
+    # 3) Teléfonos de apoderados
+    filas = [
+        {"Apoderado": a.get("nombre"), "Teléfono": a.get("telefono"), "RUT": a.get("rut"),
+         "Jugadores activos": ", ".join(a.get("jugadores_activos") or [])}
+        for a in apoderados if not celular_chileno(a.get("telefono"))
+    ]
+    _bloque_calidad(
+        "Apoderados con teléfono inválido", pd.DataFrame(filas), "telefono_apoderados",
+        "Debe ser un celular chileno: 9 dígitos que empiecen con 9 (se acepta +56). "
+        "Sin un celular válido no funcionan los enlaces de WhatsApp.",
+    )
+
+    # 4) Correos de apoderados
+    filas = [
+        {"Apoderado": a.get("nombre"), "Correo": a.get("correo"), "RUT": a.get("rut")}
+        for a in apoderados if not correo_valido(a.get("correo"))
+    ]
+    _bloque_calidad("Apoderados con correo inválido o vacío", pd.DataFrame(filas), "correo_apoderados")
+
+    # 5) Cuentas incompletas
+    filas = [
+        {"Nombre": u.get("nombre"), "Correo": u.get("correo"), "Teléfono": u.get("telefono"), "Rol": u.get("rol")}
+        for u in cuentas if not (u.get("nombre") or "").strip() or not (u.get("telefono") or "").strip()
+    ]
+    _bloque_calidad(
+        "Cuentas sin nombre o sin teléfono", pd.DataFrame(filas), "cuentas_incompletas",
+        "Complétalas en Profesores y Cuentas → Editar cuenta.",
+    )
+
+    # 6) Jugadores activos sin categoría
+    filas = [
+        {"Jugador": j.get("nombre"), "RUT": j.get("rut"), "Apoderado": j.get("apoderado_nombre")}
+        for j in jugadores if j.get("estado") == "Activo" and not j.get("categoria_id")
+    ]
+    _bloque_calidad(
+        "Jugadores activos sin categoría", pd.DataFrame(filas), "sin_categoria",
+        "No aparecen en ninguna lista de asistencia. Asígnales categoría en Plantillas.",
+    )
+
+    # 7) Pagos con fecha futura
+    filas = [
+        {"Jugador": p.get("jugador_nombre"), "RUT": p.get("jugador_rut"), "Concepto": p.get("concepto_nombre"),
+         "Periodo": p.get("periodo"), "Monto": p.get("monto"), "Método": p.get("metodo_pago"),
+         "Fecha de pago": p.get("fecha_pago")}
+        for p in pagos_futuros
+    ]
+    _bloque_calidad(
+        "Pagos con fecha futura", pd.DataFrame(filas), "pagos_fecha_futura",
+        "Suelen ser errores de digitación del año. Se corrigen en Pagos → Historial → editar pago.",
+    )
+
+
 def render_administracion() -> None:
-    
+
     # Seguridad básica
     if st.session_state.user.get("rol") != "Administrador":
         st.error("No tienes permisos para acceder a este módulo.")
@@ -441,11 +703,16 @@ def render_administracion() -> None:
 
     st.title(":material/shield_person: Administración y Panel de Control")
     
-    if "msg_admin" in st.session_state:
-        st.success(st.session_state.msg_admin)
-        del st.session_state.msg_admin
+    # Contenedor SIEMPRE presente: si el mensaje se dibujara solo a veces, las
+    # pestañas de abajo cambiarían de posición entre recargas y, como tienen key,
+    # el navegador dejaba copias viejas apiladas (pestañas duplicadas).
+    with st.container():
+        if "msg_admin" in st.session_state:
+            st.success(st.session_state.msg_admin)
+            del st.session_state.msg_admin
 
-    tab1, tab2, tab3, tab_apoderados, tab_legal, tab_correos = st.tabs(["Dashboard", "Profesores y Cuentas", "Control de Accesos", "Portal Apoderado", "Cumplimiento Legal", "Correos Automáticos"])
+    tab1, tab2, tab3, tab_apoderados, tab_legal, tab_correos, tab_calidad = st.tabs(["Dashboard", "Profesores y Cuentas", "Control de Accesos", "Portal Apoderado", "Cumplimiento Legal", "Correos Automáticos", "Datos a Corregir"],
+        key="tabs_admin", on_change="rerun")
 
     with tab1:
         _LOOKER_DEFAULT = "https://lookerstudio.google.com/embed/reporting/92d59a3c-c1e0-40a5-b0b2-75dc213f757d"
@@ -519,29 +786,45 @@ def render_administracion() -> None:
                 st.session_state["form_key_admin"] = 0
                 
             with st.form(f"form_crear_usuario_{st.session_state['form_key_admin']}", clear_on_submit=False):
-                st.markdown("#### Nuevo Profesor")
+                st.markdown("#### Nueva Cuenta")
+                n_rol = st.selectbox(
+                    "Rol *",
+                    ["Profesor", "Administrador"],
+                    help="Un Administrador ve y gestiona todo el sistema. Un Profesor solo marca asistencia.",
+                )
                 n_email = st.text_input("Correo (Login) *")
                 n_pass = st.text_input("Contraseña *", type="password")
                 n_pass2 = st.text_input("Confirmar Contraseña *", type="password")
                 n_nombre = st.text_input("Nombre Completo *")
                 n_telefono = st.text_input("Teléfono de Contacto *", placeholder="+56 9 1234 5678")
-                
-                # Por defecto un profesor solo verá Asistencia
-                permisos_defecto = ["Control de Asistencia"]
-                
+
+                # Un profesor solo puede usar Asistencia (lo demás lo bloquea la
+                # base de datos); un administrador no necesita permisos explícitos.
+                permisos_defecto = ["Control de Asistencia"] if n_rol == "Profesor" else []
+
                 submitted = st.form_submit_button("Crear Cuenta", type="primary", width="stretch")
                 if submitted:
-                    if not n_email.strip() or not n_pass.strip() or not n_nombre.strip() or not n_pass2.strip() or not n_telefono.strip():
-                        st.error("Completa los campos obligatorios (*).", icon=":material/error:")
-                    elif n_pass != n_pass2:
-                        st.error("Las contraseñas no coinciden.", icon=":material/error:")
+                    # La contraseña NO se recorta (strip): los espacios son parte de ella.
+                    err_nuevo = None
+                    if not n_email.strip() or not n_nombre.strip() or not n_telefono.strip():
+                        err_nuevo = "Completa los campos obligatorios (*)."
+                    elif not correo_valido(n_email):
+                        err_nuevo = "El correo no tiene un formato válido."
+                    else:
+                        err_nuevo = (
+                            validar_nueva_contrasena(n_pass, n_pass2)
+                            or validar_nombre_completo(n_nombre, "El nombre")
+                            or validar_celular_chileno(n_telefono, "El teléfono")
+                        )
+                    if err_nuevo:
+                        st.error(err_nuevo, icon=":material/error:")
                     else:
                         nuevo = {
-                            "username": n_email.strip(),
-                            "password": n_pass.strip(),
-                            "nombre": n_nombre.strip(),
-                            "telefono": n_telefono.strip(),
-                            "rol": "Profesor",
+                            "username": n_email.strip().lower(),
+                            "password": n_pass,
+                            "nombre": " ".join(n_nombre.split()),
+                            "telefono": formatear_celular_chileno(n_telefono),
+                            "rol": n_rol,
                             "permisos": permisos_defecto
                         }
                         if crear_usuario(nuevo):
@@ -568,19 +851,23 @@ def render_administracion() -> None:
                     if "correo" not in df_usr.columns:
                         df_usr["correo"] = "Sin correo"
                     
-                    columnas = ["nombre", "correo", "telefono", "rol", "permisos"]
-                    # use_container_width habilita el scroll horizontal automático cuando es necesario
-                    st.dataframe(df_usr[[c for c in columnas if c in df_usr.columns]], hide_index=True, use_container_width=True)
+                    if "desactivada" in df_usr.columns:
+                        df_usr["estado"] = df_usr["desactivada"].map(lambda d: "Desactivada" if d else "Activa")
+
+                    columnas = ["nombre", "correo", "telefono", "rol", "estado", "permisos"]
+                    # width="stretch" habilita el scroll horizontal automático cuando es necesario
+                    st.dataframe(df_usr[[c for c in columnas if c in df_usr.columns]], hide_index=True, width="stretch")
                 
                 st.markdown("---")
                 st.markdown("#### Eliminar Cuenta")
                 lista_nombres = [u["id"] for u in usuarios if u["id"] != st.session_state.user.get("id")]
-                
+
                 def formato_usuario_eliminar(usr_id):
                     if usr_id == "-- Seleccionar --": return usr_id
                     return next((u.get("nombre", "Sin Nombre") for u in usuarios if u.get("id") == usr_id), usr_id)
 
                 usr_eliminar = st.selectbox("Seleccionar cuenta a eliminar", ["-- Seleccionar --"] + lista_nombres, format_func=formato_usuario_eliminar)
+                st.caption("Para conservar el historial, mejor usa «Desactivar cuenta» (sección de abajo): bloquea el ingreso sin borrar nada.")
                 if st.button("Eliminar Cuenta Seleccionada", type="secondary"):
                     if usr_eliminar == "-- Seleccionar --":
                         st.warning("Selecciona una cuenta para eliminar.")
@@ -588,6 +875,8 @@ def render_administracion() -> None:
                         st.session_state.msg_admin = "Usuario eliminado."
                         obtener_usuarios.clear()
                         st.rerun()
+
+        _render_editar_cuenta(usuarios)
 
     with tab3:
         st.subheader("Control de Accesos a Módulos")
@@ -608,8 +897,11 @@ def render_administracion() -> None:
                 
                 st.markdown(f"**Modificando a:** {datos_usr.get('nombre', 'Sin Nombre')}")
                 
-                modulos_disponibles = ["Registrar Jugador", "Plantillas", "Control de Asistencia", "Categorias", "Pagos"]
-                
+                # Solo se pueden habilitar los módulos que la base de datos deja
+                # usar a un Profesor (RLS). Los demás se muestran bloqueados para
+                # que quede claro por qué no se pueden activar.
+                modulos_disponibles = MODULOS_PROFESOR_CONFIGURABLES
+
                 with st.form("form_permisos"):
                     nuevos_permisos = []
                     for mod in modulos_disponibles:
@@ -617,7 +909,13 @@ def render_administracion() -> None:
                         tiene = st.checkbox(mod, value=(mod in permisos_actuales))
                         if tiene:
                             nuevos_permisos.append(mod)
-                            
+                    for mod in MODULOS_SOLO_ADMIN:
+                        st.checkbox(mod, value=False, disabled=True, key=f"perm_bloq_{mod}")
+                    st.caption(
+                        "Registrar Jugador, Plantillas, Categorias y Pagos requieren rol "
+                        "Administrador. Inicio y Mi QR están siempre disponibles para el Profesor."
+                    )
+
                     if st.form_submit_button("Guardar Permisos", type="primary"):
                         if actualizar_usuario(usr_sel, {"permisos": nuevos_permisos}):
                             st.session_state.msg_admin = "Permisos actualizados."
@@ -641,7 +939,7 @@ def render_administracion() -> None:
             _render_solicitudes_inscripcion(obtener_categorias())
         else:
             st.subheader("Invitaciones a Apoderados")
-            st.write("Genera enlaces de acceso únicos (válidos por 7 días), cópialos en un clic o envíalos por WhatsApp.")
+            st.write("Genera enlaces de acceso únicos (válidos por 7 días): cópialos con un clic o envíalos por WhatsApp.")
 
             apoderados_todos = obtener_apoderados_con_estado()
             apoderados = [a for a in apoderados_todos if "BORRADO" not in str(a.get("rut") or "")]
@@ -751,6 +1049,8 @@ def render_administracion() -> None:
                                     icon=":material/warning:",
                                 )
                             boton_copiar_link(inv_actual["link"], etiqueta="Copiar link", key=f"copy_inv_{inv_actual['apoderado_id']}")
+                            # Respaldo si el botón no carga: st.code trae su propio ícono de copiar
+                            st.code(inv_actual["link"], language=None)
                             if inv_actual.get("url_wsp"):
                                 wsp_safe = html_escape(inv_actual["url_wsp"], quote=True)
                                 st.markdown(
@@ -768,15 +1068,18 @@ def render_administracion() -> None:
                         st.markdown("#### :material/lock_reset: Restablecer Clave")
                         st.info("Si un apoderado olvidó su clave, puedes forzar una nueva clave aquí.")
                         apo_reset_id = st.selectbox("Apoderado", [a["id"] for a in apoderados], format_func=format_apo, key="reset_apo_sel")
-                        nueva_clave = st.text_input("Nueva Contraseña", type="password", placeholder="Mínimo 8 caracteres")
+                        nueva_clave = st.text_input("Nueva Contraseña", type="password", placeholder="Mínimo 8 caracteres, con letras y números")
+                        nueva_clave2 = st.text_input("Confirmar Nueva Contraseña", type="password")
                         btn_reset = st.form_submit_button("Restablecer", type="primary", width="stretch")
 
-                        if btn_reset and apo_reset_id and nueva_clave:
+                        if btn_reset and apo_reset_id:
                             apo_data = next((x for x in apoderados if x["id"] == apo_reset_id), None)
+                            # La contraseña no se recorta (strip): los espacios cuentan.
+                            err_clave = validar_nueva_contrasena(nueva_clave, nueva_clave2)
                             if apo_data and apo_data.get("estado_cuenta") != "activa":
                                 st.error("El apoderado no tiene una cuenta activa.")
-                            elif len(nueva_clave) < 8:
-                                st.warning("La contraseña debe tener al menos 8 caracteres.")
+                            elif err_clave:
+                                st.warning(err_clave)
                             else:
                                 from backend.database import restablecer_contrasena_admin
                                 with st.spinner("Restableciendo..."):
@@ -963,6 +1266,9 @@ def render_administracion() -> None:
                 )
                 st.caption("Datos para Gmail: servidor `smtp.gmail.com`, puerto `587`, seguridad `STARTTLS`. Usuario y remitente: el correo completo.")
                 st.warning("No uses la contraseña normal de la cuenta: Gmail la rechaza. Si cambias la contraseña de la cuenta, la clave de aplicación se revoca y hay que crear otra.", icon=":material/warning:")
+
+    with tab_calidad:
+        _render_calidad_datos()
 
 if __name__ == '__main__':
     import streamlit as st

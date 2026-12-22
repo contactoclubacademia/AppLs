@@ -9,14 +9,39 @@ Diseno corporativo: contenedores con borde, botones primary, iconos Material.
 
 
 
+import re
 from datetime import date
+from backend.utils import hoy_chile
 
 import streamlit as st
 
 from backend.database import obtener_categorias, guardar_jugador
 
 
-from backend.utils import validar_rut, verificar_permisos
+from backend.utils import (
+    correo_valido,
+    formatear_celular_chileno,
+    normalizar_rut_simple,
+    validar_celular_chileno,
+    validar_nombre_completo,
+    validar_rut,
+    verificar_permisos,
+)
+
+
+def _rango_anio_categoria(nombre_categoria: str, anio_actual: int):
+    """Años de nacimiento esperados para una categoría "Sub-N" / "Sub N" / "SubN".
+
+    Sub-N son los menores de N años en el año en curso: nacidos desde
+    (año - N + 1). En la práctica una categoría agrupa dos generaciones, así que
+    el rango esperado es (año - N + 1) .. (año - N + 2). Devuelve (desde, hasta, N)
+    o None si el nombre no sigue ese patrón ("Juvenil", etc.: sin sugerencia).
+    """
+    m = re.search(r"sub[\s\-]*(\d{1,2})(?!\d)", str(nombre_categoria or ""), re.IGNORECASE)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return anio_actual - n + 1, anio_actual - n + 2, n
 
 
 def render_registro() -> None:
@@ -60,7 +85,7 @@ def render_registro() -> None:
 
     # Marca en rojo el borde de un RUT mal escrito mientras se escribe
     def _css_rojo(key: str, valor: str) -> str:
-        if valor.strip() and not validar_rut(valor):
+        if valor.strip() and not validar_rut(normalizar_rut_simple(valor)):
             return f".st-key-{key} input {{ border: 1px solid #e53935 !important; box-shadow: 0 0 0 1px #e53935 !important; }}"
         return ""
 
@@ -69,7 +94,7 @@ def render_registro() -> None:
         st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
 
     def _aviso_rut(valor: str) -> None:
-        if valor.strip() and not validar_rut(valor):
+        if valor.strip() and not validar_rut(normalizar_rut_simple(valor)):
             st.caption(":red[RUT inválido. Formato: 8 dígitos + guion + dígito o K (ej: 21988505-9)]")
 
     # Seccion 1: Datos del Jugador
@@ -81,11 +106,32 @@ def render_registro() -> None:
             _aviso_rut(rut_jugador)
             nombre_jugador = st.text_input("Nombre Completo *", placeholder="Nombre y apellidos", key=f"reg_nom_j_{k}")
         with c2:
+            # Sugerencia según la categoría ("Sub-12" -> nacidos 2015-2016). La key
+            # incluye el id de la categoría: al cambiarla, el widget es "nuevo" y
+            # toma el valor sugerido como default (si no, Streamlit conservaría el
+            # valor que quedó del widget anterior).
+            anio_hoy = hoy_chile().year
+            cat_id = categoria_sel.get("id", "x") if isinstance(categoria_sel, dict) else "x"
+            cat_nombre = categoria_sel.get("nombre", "") if isinstance(categoria_sel, dict) else ""
+            rango = _rango_anio_categoria(cat_nombre, anio_hoy)
+            anio_defecto = 2014
+            if rango:
+                anio_defecto = max(2005, min(anio_hoy, rango[0]))
             anio_nacimiento = st.number_input(
                 "Año de Nacimiento *",
-                min_value=2005, max_value=date.today().year, value=2014, step=1,
-                key=f"reg_anio_{k}",
+                min_value=2005, max_value=anio_hoy, value=anio_defecto, step=1,
+                key=f"reg_anio_{k}_{cat_id}",
             )
+            if rango:
+                st.caption(
+                    f"Categoría Sub-{rango[2]}: lo esperado es haber nacido en {rango[0]} o {rango[1]}."
+                )
+                if not (rango[0] <= int(anio_nacimiento) <= rango[1]):
+                    st.warning(
+                        f"El año {int(anio_nacimiento)} no calza con la categoría {cat_nombre} "
+                        f"({rango[0]}–{rango[1]}). Puedes guardarlo igual si es correcto.",
+                        icon=":material/warning:",
+                    )
 
     # Seccion 2: Datos del Apoderado
     with st.container(border=True):
@@ -104,7 +150,8 @@ def render_registro() -> None:
         rut_jugador, nombre_jugador, rut_apoderado, nombre_apoderado,
         telefono_apoderado, telefono_emergencia,
     ]
-    ruts_validos = validar_rut(rut_jugador) and validar_rut(rut_apoderado)
+    # Se acepta con puntos o sin guion (12.345.678-5 / 123456785): se guarda normalizado
+    ruts_validos = validar_rut(normalizar_rut_simple(rut_jugador)) and validar_rut(normalizar_rut_simple(rut_apoderado))
     completo = all(str(c).strip() for c in campos_obligatorios)
 
     if not ruts_validos and (rut_jugador.strip() or rut_apoderado.strip()):
@@ -116,20 +163,33 @@ def render_registro() -> None:
     )
 
     if enviado:
+        # Validaciones de calidad de datos (mismas reglas que el formulario público)
+        errores = [e for e in (
+            validar_nombre_completo(nombre_jugador, "El nombre del jugador"),
+            validar_nombre_completo(nombre_apoderado, "El nombre del apoderado"),
+            validar_celular_chileno(telefono_apoderado, "El teléfono del apoderado"),
+            validar_celular_chileno(telefono_emergencia, "El teléfono de emergencia"),
+        ) if e]
+        if correo_apoderado.strip() and not correo_valido(correo_apoderado):
+            errores.append("El correo del apoderado no es válido (ej: nombre@dominio.cl).")
+
         if not completo:
             st.error("Por favor completa todos los campos obligatorios (*).", icon=":material/error:")
+        elif errores:
+            for e in errores:
+                st.error(e, icon=":material/error:")
         else:
             jugador = {
-                "rut": rut_jugador.strip(),
-                "nombre": nombre_jugador.strip(),
+                "rut": normalizar_rut_simple(rut_jugador),
+                "nombre": " ".join(nombre_jugador.split()),
                 "fecha_nacimiento": f"{int(anio_nacimiento)}-01-01",
                 "categoria_id": categoria_sel["id"] if isinstance(categoria_sel, dict) else None,
                 "estado": "Activo",
-                "apoderado_rut": rut_apoderado.strip(),
-                "apoderado_nombre": nombre_apoderado.strip(),
-                "apoderado_telefono": telefono_apoderado.strip(),
-                "apoderado_correo": correo_apoderado.strip(),
-                "telefono_emergencia": telefono_emergencia.strip(),
+                "apoderado_rut": normalizar_rut_simple(rut_apoderado),
+                "apoderado_nombre": " ".join(nombre_apoderado.split()),
+                "apoderado_telefono": formatear_celular_chileno(telefono_apoderado),
+                "apoderado_correo": correo_apoderado.strip().lower(),
+                "telefono_emergencia": formatear_celular_chileno(telefono_emergencia),
             }
             if guardar_jugador(jugador):
                 cat_nombre = categoria_sel["nombre"] if isinstance(categoria_sel, dict) else "Sin categoría"

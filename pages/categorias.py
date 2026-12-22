@@ -19,6 +19,7 @@ from backend.database import (
     desvincular_jugadores_categoria,
     eliminar_categoria,
     eliminar_horario_categoria,
+    mover_jugadores_activos_categoria,
     obtener_categorias,
     obtener_horarios_categoria,
     obtener_jugadores,
@@ -554,13 +555,47 @@ def _render_horario_semanal(cat: dict) -> None:
 def _render_confirmacion_eliminar(cat: dict, n_jugadores: int) -> None:
     """Confirmación segura de eliminación, advirtiendo si hay jugadores vinculados."""
     cat_id = cat["id"]
+
+    # Con jugadores ACTIVOS no se puede eliminar: quedarían sin categoría y
+    # fuera de toda lista de asistencia. Hay que moverlos o darlos de baja.
     if n_jugadores > 0:
-        aviso = (
-            f"Hay {n_jugadores} jugador(es) activos vinculados a **{cat['nombre']}**. "
-            "¿Seguro que deseas eliminarla? Quedarán sin categoría asignada."
+        st.error(
+            f"Mueve o da de baja a sus {n_jugadores} jugadores antes de eliminarla.",
+            icon=":material/block:",
         )
-    else:
-        aviso = f"¿Confirmas eliminar la categoría **{cat['nombre']}**?"
+        otras = [c for c in obtener_categorias() if c["id"] != cat_id]
+        if otras:
+            st.caption("Atajo: pasa a todos sus jugadores activos a otra categoría.")
+            c_dest, c_mover = st.columns([2, 1], vertical_alignment="bottom")
+            with c_dest:
+                destino = st.selectbox(
+                    "Mover jugadores a",
+                    otras,
+                    format_func=lambda c: c["nombre"],
+                    key=f"mover_dest_{cat_id}",
+                )
+            with c_mover:
+                if st.button("Mover jugadores", key=f"btn_mover_{cat_id}", width="stretch", type="primary"):
+                    movidos = mover_jugadores_activos_categoria(cat_id, destino["id"])
+                    if movidos >= 0:
+                        st.session_state.msg_lista_exito = (
+                            f"{movidos} jugador(es) movidos de {cat['nombre']} a {destino['nombre']}. "
+                            "Ya puedes eliminar la categoría."
+                        )
+                        obtener_categorias.clear()
+                        st.rerun()
+        else:
+            st.caption("No hay otra categoría a la cual moverlos: crea una primero o da de baja a los jugadores desde Plantillas.")
+        if st.button("Cerrar", key=f"cancel_eliminar_{cat_id}", width="stretch"):
+            st.session_state[f"confirmar_eliminar_{cat_id}"] = False
+            st.rerun()
+        return
+
+    aviso = f"¿Confirmas eliminar la categoría **{cat['nombre']}**?"
+    aviso += (
+        "\n\nSe borrarán sus **horarios**. El **historial de asistencia** se conserva "
+        "y quedará registrado como *Sin Categoría*."
+    )
 
     st.warning(aviso, icon=":material/warning:")
     cc1, cc2 = st.columns(2)

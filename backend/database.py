@@ -6,6 +6,8 @@ import uuid
 import streamlit as st
 from supabase import create_client, Client
 
+from backend.utils import hoy_chile, normalizar_rut_simple, validar_rut
+
 logger = logging.getLogger(__name__)
 
 
@@ -72,6 +74,36 @@ def get_supabase() -> Client:
 
 
 # =============================================================================
+# PAGINACIÓN (LÍMITE DE FILAS DE POSTGREST)
+# =============================================================================
+
+_TAM_PAGINA = 1000
+
+
+def _fetch_all(construir_consulta, tam_pagina: int = _TAM_PAGINA) -> list:
+    """Trae TODAS las filas de una consulta, paginando con .range().
+
+    PostgREST (Supabase) devuelve como máximo 1000 filas por petición y corta
+    en silencio el resto. Este helper pide páginas hasta agotar el resultado.
+
+    `construir_consulta` es una función sin argumentos que devuelve una
+    consulta NUEVA cada vez (el query builder de supabase-py se muta al
+    llamar .range(), así que no se puede reutilizar entre páginas). La
+    consulta debe llevar un orden determinista que termine en una columna
+    única (p. ej. .order("id")) para que las páginas no se solapen.
+    """
+    filas: list = []
+    inicio = 0
+    while True:
+        res = construir_consulta().range(inicio, inicio + tam_pagina - 1).execute()
+        lote = res.data or []
+        filas.extend(lote)
+        if len(lote) < tam_pagina:
+            return filas
+        inicio += tam_pagina
+
+
+# =============================================================================
 # UTILIDADES MODELO COPO DE NIEVE (SNOWFLAKE)
 # =============================================================================
 
@@ -80,6 +112,18 @@ def _fecha_to_fk_tiempo(fecha) -> int:
     if isinstance(fecha, (date, datetime)):
         return int(fecha.strftime("%Y%m%d"))
     return int(str(fecha).replace("-", "").split("T")[0].split(" ")[0])
+
+
+def _rechazar_fecha_futura_asistencia(fk_tiempo: int) -> bool:
+    """True (y avisa en pantalla) si la fecha de asistencia es posterior a hoy.
+
+    No se pasa lista de una clase que aún no ocurre: casi siempre es un error
+    de fecha. Compara contra el día de Chile, no el del servidor.
+    """
+    if int(fk_tiempo) > _fecha_to_fk_tiempo(hoy_chile()):
+        st.error("No se puede registrar asistencia con fecha futura.", icon=":material/error:")
+        return True
+    return False
 
 
 def _asegurar_fk_tiempo(fk_tiempo: int) -> None:
@@ -126,10 +170,12 @@ def guardar_jugador(datos_completos: dict) -> bool:
         datos_completos["apoderado_id"] = res_apo.data[0]["id"]
         res_jug = get_supabase().table("dim_jugador").insert(datos_completos).execute()
 
-        # 3. Todo jugador nuevo nace debiendo la matricula
+        # 3. Todo jugador nuevo nace debiendo la matricula y,
+        #    si el mes en curso ya se emitio para los demas, su mensualidad.
         if res_jug.data:
-            from backend.cobros import asegurar_cargo_matricula
+            from backend.cobros import asegurar_cargo_matricula, asegurar_cargo_mensualidad
             asegurar_cargo_matricula(res_jug.data[0]["id"])
+            asegurar_cargo_mensualidad(res_jug.data[0]["id"])
         return True
     except Exception as e:
         logger.error(f"Error al guardar jugador: {e}")
@@ -137,49 +183,152 @@ def guardar_jugador(datos_completos: dict) -> bool:
         return False
 
 def actualizar_jugador(id: str, datos_completos: dict) -> bool:
+    """Actualiza un jugador y, si vienen, los datos de su apoderado.
+
+    RUT: solo se valida el dígito verificador cuando el RUT CAMBIA respecto del
+    guardado (hay datos legados con RUT inválido que deben seguir pudiendo
+    editarse en lo demás). Corregir el RUT del apoderado actualiza ESE
+    apoderado; nunca crea uno duplicado. Si el RUT nuevo ya pertenece a otro
+    apoderado, el jugador se vincula a ese.
+    """
     try:
         apoderado_keys = ["apoderado_rut", "apoderado_nombre", "apoderado_telefono", "apoderado_correo", "telefono_emergencia"]
         apoderado_data = {}
         for k in apoderado_keys:
             if k in datos_completos:
                 apoderado_data[k] = datos_completos.pop(k)
-        
-        if "apoderado_rut" in apoderado_data and apoderado_data["apoderado_rut"]:
-            apoderado_upd = {
-                "rut": apoderado_data["apoderado_rut"],
-                "nombre": apoderado_data.get("apoderado_nombre", ""),
-                "telefono": apoderado_data.get("apoderado_telefono", ""),
-                "correo": apoderado_data.get("apoderado_correo", ""),
-                "telefono_emergencia": apoderado_data.get("telefono_emergencia", "")
-            }
-            res_apo = get_supabase().table("dim_apoderado").upsert(apoderado_upd, on_conflict="rut").execute()
-            if res_apo.data:
-                datos_completos["apoderado_id"] = res_apo.data[0]["id"]
 
-        # Un jugador inactivo no pertenece a ninguna categoria: al marcarlo
-        # Inactivo se desvincula siempre, por cualquier via que llegue aqui.
-        if datos_completos.get("estado") == "Inactivo":
-            datos_completos["categoria_id"] = None
+        # Estado actual: sirve para detectar cambios de RUT, bajas y reactivaciones
+        actual = {}
+        try:
+            res_act = (
+                get_supabase().table("dim_jugador")
+                .select("rut, estado, apoderado_id, dim_apoderado(id, rut)")
+                .eq("id", id).limit(1).execute()
+            )
+            actual = (res_act.data or [{}])[0]
+        except Exception as e_act:
+            logger.warning(f"No se pudo leer el estado actual del jugador {id}: {e_act}")
+        apo_id_actual = actual.get("apoderado_id")
+        rut_apo_actual = (actual.get("dim_apoderado") or {}).get("rut", "")
+
+        # --- RUT del jugador ---
+        if datos_completos.get("rut"):
+            rut_j = normalizar_rut_simple(datos_completos["rut"])
+            if rut_j == normalizar_rut_simple(actual.get("rut", "")):
+                datos_completos.pop("rut")          # sin cambio: no tocar el guardado
+            elif not validar_rut(rut_j):
+                st.error("El RUT del jugador no es válido (ej: 21988505-9).", icon=":material/error:")
+                return False
+            else:
+                datos_completos["rut"] = rut_j
+
+        # --- Apoderado ---
+        if apoderado_data.get("apoderado_rut"):
+            rut_apo = normalizar_rut_simple(apoderado_data["apoderado_rut"])
+            cambio_rut = rut_apo != normalizar_rut_simple(rut_apo_actual)
+            if cambio_rut and not validar_rut(rut_apo):
+                st.error("El RUT del apoderado no es válido (ej: 12345678-9).", icon=":material/error:")
+                return False
+
+            campos_apo = {}
+            for clave_form, columna in (
+                ("apoderado_nombre", "nombre"), ("apoderado_telefono", "telefono"),
+                ("apoderado_correo", "correo"), ("telefono_emergencia", "telefono_emergencia"),
+            ):
+                if clave_form in apoderado_data:
+                    campos_apo[columna] = apoderado_data[clave_form]
+
+            if apo_id_actual:
+                vincular_a = None
+                if cambio_rut:
+                    otro = (
+                        get_supabase().table("dim_apoderado").select("id, nombre")
+                        .eq("rut", rut_apo).neq("id", apo_id_actual).limit(1).execute().data
+                    ) or []
+                    if otro:
+                        vincular_a = otro[0]
+                if vincular_a:
+                    # Ese RUT ya es de otro apoderado: se vincula al jugador con él
+                    # y NO se pisan sus datos con los del formulario.
+                    datos_completos["apoderado_id"] = vincular_a["id"]
+                    st.warning(
+                        f"El RUT {rut_apo} ya pertenece a «{vincular_a.get('nombre', 'otro apoderado')}»: "
+                        "el jugador quedó vinculado a ese apoderado existente.",
+                        icon=":material/link:",
+                    )
+                else:
+                    if cambio_rut:
+                        campos_apo["rut"] = rut_apo
+                    if campos_apo:
+                        get_supabase().table("dim_apoderado").update(campos_apo).eq("id", apo_id_actual).execute()
+                    obtener_apoderados_con_estado.clear()
+            else:
+                # Jugador sin apoderado: se crea o reutiliza el del RUT indicado
+                if not validar_rut(rut_apo):
+                    st.error("El RUT del apoderado no es válido (ej: 12345678-9).", icon=":material/error:")
+                    return False
+                campos_apo["rut"] = rut_apo
+                res_apo = get_supabase().table("dim_apoderado").upsert(campos_apo, on_conflict="rut").execute()
+                if res_apo.data:
+                    datos_completos["apoderado_id"] = res_apo.data[0]["id"]
+                obtener_apoderados_con_estado.clear()
+
+        # Al marcarlo Inactivo CONSERVA su categoría (igual que eliminar_jugador):
+        # así, al reactivarlo, vuelve a la misma. Los listados y conteos ya
+        # excluyen a los inactivos porque filtran por estado.
 
         res = get_supabase().table("dim_jugador").update(datos_completos).eq("id", id).execute()
         if not res.data:
             st.error("No se pudo actualizar (0 filas afectadas).", icon=":material/error:")
             return False
+
+        # Efectos sobre los cobros del cambio de estado
+        estado_nuevo = datos_completos.get("estado")
+        estado_previo = actual.get("estado")
+        if estado_nuevo == "Inactivo" and estado_previo != "Inactivo":
+            from backend.cobros import anular_cargos_futuros_jugador
+            anular_cargos_futuros_jugador(id)
+        elif estado_nuevo == "Activo" and estado_previo == "Inactivo":
+            _cobros_por_reactivacion(id)
         return True
     except Exception as e:
         logger.error(f"Error al actualizar jugador: {e}")
         st.error("No se pudo actualizar el jugador. Intenta de nuevo.")
         return False
 
+
+def _cobros_por_reactivacion(jugador_id: str) -> None:
+    """Cobros de un jugador que vuelve: restituye lo anulado por su baja (del mes
+    en curso en adelante), asegura la matrícula y su mensualidad
+    del mes en curso si ese mes ya se emitió. Nunca lanza."""
+    try:
+        from backend.cobros import (
+            asegurar_cargo_matricula,
+            asegurar_cargo_mensualidad,
+            reactivar_cargos_por_baja,
+        )
+        reactivar_cargos_por_baja(jugador_id)
+        asegurar_cargo_matricula(jugador_id)
+        asegurar_cargo_mensualidad(jugador_id)
+    except Exception as e:
+        logger.warning(f"No se pudieron ajustar los cobros del jugador reactivado {jugador_id}: {e}")
+
+
 def eliminar_jugador(id: str) -> bool:
     try:
+        # La categoría se conserva: así, al reactivarlo, vuelve a la misma. Un
+        # jugador inactivo no aparece en listas de asistencia ni en conteos
+        # (todos filtran por estado = Activo).
         res = get_supabase().table("dim_jugador").update({
             "estado": "Inactivo",
-            "categoria_id": None
         }).eq("id", id).execute()
         if not res.data:
             st.error("No se pudo dar de baja al jugador.", icon=":material/error:")
             return False
+        # La baja anula las mensualidades futuras sin pagos (las pasadas no se tocan)
+        from backend.cobros import anular_cargos_futuros_jugador
+        anular_cargos_futuros_jugador(id)
         return True
     except Exception as e:
         logger.error(f"Error al dar de baja jugador: {e}")
@@ -195,6 +344,7 @@ def activar_jugador(id: str, categoria_id: str) -> bool:
         if not res.data:
             st.error("No se pudo activar al jugador.", icon=":material/error:")
             return False
+        _cobros_por_reactivacion(id)
         return True
     except Exception as e:
         logger.error(f"Error al activar jugador: {e}")
@@ -204,14 +354,17 @@ def activar_jugador(id: str, categoria_id: str) -> bool:
 @user_cached(ttl=60)
 def obtener_jugadores(categoria_id: Optional[str] = None) -> list:
     try:
-        query = get_supabase().table("dim_jugador").select("*, dim_categoria(nombre), dim_apoderado(*)")
-        if categoria_id:
-            query = query.eq("categoria_id", categoria_id)
-        res = query.execute()
-        
+        def _consulta():
+            q = get_supabase().table("dim_jugador").select("*, dim_categoria(nombre), dim_apoderado(*)")
+            if categoria_id:
+                q = q.eq("categoria_id", categoria_id)
+            return q.order("id")
+
+        filas = _fetch_all(_consulta)
+
         jugadores_procesados = []
-        if res.data:
-            for j in res.data:
+        if filas:
+            for j in filas:
                 apoderado = j.pop("dim_apoderado", {}) or {}
                 j["apoderado_rut"] = apoderado.get("rut", "")
                 j["apoderado_nombre"] = apoderado.get("nombre", "")
@@ -274,6 +427,30 @@ def desvincular_jugadores_categoria(id: str) -> bool:
         logger.error(f"Error al desvincular jugadores: {e}")
         st.error("No se pudieron desvincular los jugadores de la categoría.")
         return False
+
+def mover_jugadores_activos_categoria(origen_id: str, destino_id: str) -> int:
+    """Pasa los jugadores ACTIVOS de una categoría a otra. Retorna cuántos movió (-1 si falló).
+
+    Se usa para poder eliminar una categoría sin dejar jugadores activos sin
+    categoría (quedarían fuera de toda lista de asistencia).
+    """
+    try:
+        if not origen_id or not destino_id or origen_id == destino_id:
+            return -1
+        res = (
+            get_supabase().table("dim_jugador")
+            .update({"categoria_id": destino_id})
+            .eq("categoria_id", origen_id)
+            .eq("estado", "Activo")
+            .execute()
+        )
+        obtener_jugadores.clear()
+        return len(res.data or [])
+    except Exception as e:
+        logger.error(f"Error al mover jugadores de categoría: {e}")
+        st.error("No se pudieron mover los jugadores a la otra categoría.")
+        return -1
+
 
 def eliminar_categoria(id: str) -> bool:
     try:
@@ -373,6 +550,8 @@ def guardar_asistencia(fecha: date | str, categoria_id: str, registros: list) ->
         return True
     try:
         fk_tiempo = _fecha_to_fk_tiempo(fecha)
+        if _rechazar_fecha_futura_asistencia(fk_tiempo):
+            return False
         current_user_id = st.session_state.user.get("id")
         soporta_ext = asistencia_soporta_extendido()
         usa_ext = any(
@@ -424,8 +603,7 @@ def guardar_asistencia(fecha: date | str, categoria_id: str, registros: list) ->
 @user_cached(ttl=60)
 def obtener_asistencia_general(mes: Optional[int] = None, anio: Optional[int] = None) -> list:
     try:
-        query = get_supabase().table("fact_asistencia").select("*, dim_jugador(nombre, rut, dim_categoria(nombre)), dim_tiempo(fecha)")
-        
+        fk_inicio = fk_fin = None
         if anio and mes:
             # Filtrar directamente por rango de fk_tiempo (YYYYMMDD)
             # Esto es más eficiente que filtrar por atributos embebidos de dim_tiempo
@@ -433,12 +611,19 @@ def obtener_asistencia_general(mes: Optional[int] = None, anio: Optional[int] = 
             ultimo_dia = calendar.monthrange(anio, mes)[1]
             fk_inicio = int(f"{anio}{mes:02d}01")
             fk_fin = int(f"{anio}{mes:02d}{ultimo_dia:02d}")
-            query = query.gte("fk_tiempo", fk_inicio).lte("fk_tiempo", fk_fin)
-            
-        res = query.execute()
+
+        def _consulta():
+            q = get_supabase().table("fact_asistencia").select(
+                "*, dim_jugador(nombre, rut, dim_categoria(nombre)), dim_tiempo(fecha)"
+            )
+            if fk_inicio is not None:
+                q = q.gte("fk_tiempo", fk_inicio).lte("fk_tiempo", fk_fin)
+            return q.order("fk_tiempo").order("id")
+
+        filas = _fetch_all(_consulta)
         asistencias = []
-        if res.data:
-            for row in res.data:
+        if filas:
+            for row in filas:
                 t_obj = row.get("dim_tiempo") or {}
                 jug = row.get("dim_jugador") or {}
                 cat = jug.get("dim_categoria") or {}
@@ -500,6 +685,8 @@ def guardar_asistencia_profesores(fecha: date | str, registros: list) -> bool:
         return False
     try:
         fk_tiempo = _fecha_to_fk_tiempo(fecha)
+        if _rechazar_fecha_futura_asistencia(fk_tiempo):
+            return False
         _asegurar_fk_tiempo(fk_tiempo)
         current_user_id = st.session_state.user.get("id")
         ahora_iso = datetime.utcnow().isoformat()
@@ -545,6 +732,8 @@ def registrar_asistencia_profesor_individual(fecha: date | str, profesor_id: str
         return False
     try:
         fk_tiempo = _fecha_to_fk_tiempo(fecha)
+        if _rechazar_fecha_futura_asistencia(fk_tiempo):
+            return False
         _asegurar_fk_tiempo(fk_tiempo)
         current_user_id = st.session_state.user.get("id")
         ahora_iso = datetime.utcnow().isoformat()
@@ -582,21 +771,25 @@ def registrar_asistencia_profesor_individual(fecha: date | str, profesor_id: str
 def obtener_asistencia_profesores_general(mes: Optional[int] = None, anio: Optional[int] = None) -> list:
     """Retorna el historial mensual de asistencia de profesores."""
     try:
-        query = get_supabase().table("fact_asistencia_profesores").select(
-            "*, dim_usuario(nombre, telefono), dim_tiempo(fecha)"
-        )
-
+        fk_inicio = fk_fin = None
         if anio and mes:
             import calendar
             ultimo_dia = calendar.monthrange(anio, mes)[1]
             fk_inicio = int(f"{anio}{mes:02d}01")
             fk_fin = int(f"{anio}{mes:02d}{ultimo_dia:02d}")
-            query = query.gte("fk_tiempo", fk_inicio).lte("fk_tiempo", fk_fin)
 
-        res = query.execute()
+        def _consulta():
+            q = get_supabase().table("fact_asistencia_profesores").select(
+                "*, dim_usuario(nombre, telefono), dim_tiempo(fecha)"
+            )
+            if fk_inicio is not None:
+                q = q.gte("fk_tiempo", fk_inicio).lte("fk_tiempo", fk_fin)
+            return q.order("fk_tiempo").order("id")
+
+        filas = _fetch_all(_consulta)
         asistencias = []
-        if res.data:
-            for row in res.data:
+        if filas:
+            for row in filas:
                 t_obj = row.get("dim_tiempo") or {}
                 prof = row.get("dim_usuario") or {}
                 a_out = row.copy()
@@ -657,20 +850,25 @@ def guardar_pago(pago_data: dict) -> bool:
 
     El periodo del pago debe coincidir con el del cargo que salda, porque la
     vista v_estado_cargos cruza ambos hechos por (jugador, concepto, periodo).
-    Para la matricula, que es un cobro unico sin mes, se usa el miembro
-    "No aplica" de dim_tiempo y se asegura que el cargo exista en fact_cargos.
+    La matricula es un cobro unico (sin mes ni año): usa el periodo "No aplica"
+    y se asegura que el cargo exista en fact_cargos.
+
+    Rechaza fechas de pago futuras (la fecha de hoy es la de Chile).
     """
     try:
         from backend.utils import MESES
         from backend.cobros import (
             CONCEPTO_MATRICULA,
-            PERIODO_NO_APLICA,
             asegurar_cargo_matricula,
             limpiar_cache_cobros,
+            periodo_matricula,
         )
         pago_data = pago_data.copy()
 
         fecha_str = pago_data.pop("fecha_pago")
+        if _fecha_to_fk_tiempo(fecha_str) > _fecha_to_fk_tiempo(hoy_chile()):
+            st.error("La fecha de pago no puede ser futura.", icon=":material/error:")
+            return False
         pago_data["fk_tiempo_pago"] = _fecha_to_fk_tiempo(fecha_str)
 
         concepto_id = int(pago_data.get("concepto_id", 1))
@@ -679,7 +877,8 @@ def guardar_pago(pago_data: dict) -> bool:
         mes = pago_data.pop("mes_correspondiente", None)
         anio = pago_data.pop("anio_correspondiente", None)
         if concepto_id == CONCEPTO_MATRICULA:
-            pago_data["fk_tiempo_periodo"] = PERIODO_NO_APLICA
+            # Cobro único: sin mes ni año
+            pago_data["fk_tiempo_periodo"] = periodo_matricula()
             if pago_data.get("jugador_id"):
                 asegurar_cargo_matricula(pago_data["jugador_id"])
         else:
@@ -689,9 +888,22 @@ def guardar_pago(pago_data: dict) -> bool:
         _asegurar_fk_tiempo(pago_data["fk_tiempo_pago"])
         _asegurar_fk_tiempo(pago_data["fk_tiempo_periodo"])
 
+        # El apoderado ve sus pagos (y el estado de sus cargos en
+        # v_estado_cargos) por fact_pagos.apoderado_id (RLS): un pago sin él
+        # queda invisible en el portal y el mes figura impago.
+        if not pago_data.get("apoderado_id") and pago_data.get("jugador_id"):
+            res_apo = (
+                get_supabase().table("dim_jugador").select("apoderado_id")
+                .eq("id", pago_data["jugador_id"]).limit(1).execute().data
+            ) or []
+            if res_apo and res_apo[0].get("apoderado_id"):
+                pago_data["apoderado_id"] = res_apo[0]["apoderado_id"]
+
         get_supabase().table("fact_pagos").insert(pago_data).execute()
 
         obtener_pagos.clear()
+        obtener_pagos_apoderado.clear()
+        obtener_pagos_fecha_futura.clear()
         limpiar_cache_cobros()
         return True
     except Exception as e:
@@ -702,25 +914,38 @@ def guardar_pago(pago_data: dict) -> bool:
 def actualizar_pago(id: str, datos: dict) -> bool:
     try:
         from backend.utils import MESES
-        from backend.cobros import CONCEPTO_MATRICULA, PERIODO_NO_APLICA, limpiar_cache_cobros
+        from backend.cobros import (
+            CONCEPTO_MATRICULA,
+            asegurar_cargo_matricula,
+            limpiar_cache_cobros,
+            periodo_matricula,
+        )
 
         datos = datos.copy()
         # Verificar concepto real del pago para nunca corromper fk_tiempo_periodo de una matrícula
         concepto_id = datos.get("concepto_id")
-        if concepto_id is None:
-            res_orig = get_supabase().table("fact_pagos").select("concepto_id").eq("id", id).limit(1).execute()
-            if res_orig.data:
+        jugador_id_pago = None
+        res_orig = get_supabase().table("fact_pagos").select("concepto_id, jugador_id").eq("id", id).limit(1).execute()
+        if res_orig.data:
+            jugador_id_pago = res_orig.data[0].get("jugador_id")
+            if concepto_id is None:
                 concepto_id = int(res_orig.data[0].get("concepto_id") or 1)
         es_matricula = int(concepto_id or 1) == CONCEPTO_MATRICULA
 
         if "fecha_pago" in datos:
+            if _fecha_to_fk_tiempo(datos["fecha_pago"]) > _fecha_to_fk_tiempo(hoy_chile()):
+                st.error("La fecha de pago no puede ser futura.", icon=":material/error:")
+                return False
             datos["fk_tiempo_pago"] = _fecha_to_fk_tiempo(datos.pop("fecha_pago"))
             _asegurar_fk_tiempo(datos["fk_tiempo_pago"])
 
         if es_matricula:
+            # La matrícula es un cobro único: nunca lleva mes ni año
             datos.pop("mes_correspondiente", None)
             datos.pop("anio_correspondiente", None)
-            datos["fk_tiempo_periodo"] = PERIODO_NO_APLICA
+            datos["fk_tiempo_periodo"] = periodo_matricula()
+            if jugador_id_pago:
+                asegurar_cargo_matricula(jugador_id_pago)
         elif "mes_correspondiente" in datos and "anio_correspondiente" in datos:
             mes = datos.pop("mes_correspondiente")
             anio = datos.pop("anio_correspondiente")
@@ -736,6 +961,7 @@ def actualizar_pago(id: str, datos: dict) -> bool:
             st.error("No se pudo actualizar el pago.", icon=":material/error:")
             return False
         obtener_pagos.clear()
+        obtener_pagos_fecha_futura.clear()
         limpiar_cache_cobros()
         return True
     except Exception as e:
@@ -752,6 +978,7 @@ def eliminar_pago(id: str) -> bool:
             st.error("No se pudo eliminar el pago.", icon=":material/error:")
             return False
         obtener_pagos.clear()
+        obtener_pagos_fecha_futura.clear()
         limpiar_cache_cobros()
         return True
     except Exception as e:
@@ -769,23 +996,25 @@ def obtener_pagos(
         from backend.utils import MESES
         from backend.cobros import CONCEPTO_MATRICULA
 
-        query = get_supabase().table("fact_pagos").select(
-            "*, dim_jugador(nombre, rut, dim_categoria(nombre)), "
-            "tpago:dim_tiempo!fact_pagos_fk_tiempo_pago_fkey(fecha), "
-            "tperiodo:dim_tiempo!fact_pagos_fk_tiempo_periodo_fkey(mes, anio)"
-        )
+        def _consulta():
+            q = get_supabase().table("fact_pagos").select(
+                "*, dim_jugador(nombre, rut, dim_categoria(nombre)), "
+                "tpago:dim_tiempo!fact_pagos_fk_tiempo_pago_fkey(fecha), "
+                "tperiodo:dim_tiempo!fact_pagos_fk_tiempo_periodo_fkey(mes, anio)"
+            )
+            if concepto_id is not None:
+                q = q.eq("concepto_id", int(concepto_id))
+            # Orden total (fecha + id) para que la paginación no repita filas
+            return q.order("fk_tiempo_pago", desc=True).order("id")
 
-        if concepto_id is not None:
-            query = query.eq("concepto_id", int(concepto_id))
-
-        res = query.order("fk_tiempo_pago", desc=True).execute()
+        filas = _fetch_all(_consulta)
 
         idx_mes_filtro = (MESES.index(mes) + 1) if (mes and mes in MESES) else None
         anio_filtro = int(anio) if anio else None
 
         pagos_procesados = []
-        if res.data:
-            for p in res.data:
+        if filas:
+            for p in filas:
                 cid = int(p.get("concepto_id") or 1)
                 es_mat = cid == CONCEPTO_MATRICULA
                 t_pago = p.get("tpago") or {}
@@ -870,6 +1099,54 @@ def obtener_estado_pagos_mes(mes: int, anio: int) -> list:
     return filas
 
 
+@user_cached(ttl=60)
+def obtener_pagos_fecha_futura() -> list:
+    """Pagos cuya fecha de pago es posterior a hoy (error de digitación).
+
+    No se corrigen solos: el administrador los revisa y los edita a mano. Cada
+    dict trae id, jugador_nombre, jugador_rut, concepto_nombre, periodo, monto,
+    metodo_pago y fecha_pago (texto AAAA-MM-DD).
+    """
+    try:
+        from backend.utils import MESES
+        from backend.cobros import CONCEPTO_MATRICULA
+
+        hoy_fk = _fecha_to_fk_tiempo(hoy_chile())
+        filas = _fetch_all(
+            lambda: get_supabase().table("fact_pagos").select(
+                "id, monto, metodo_pago, concepto_id, fk_tiempo_pago, "
+                "dim_jugador(nombre, rut), "
+                "tpago:dim_tiempo!fact_pagos_fk_tiempo_pago_fkey(fecha), "
+                "tperiodo:dim_tiempo!fact_pagos_fk_tiempo_periodo_fkey(mes, anio)"
+            ).gt("fk_tiempo_pago", hoy_fk).order("fk_tiempo_pago").order("id")
+        )
+        salida = []
+        for p in filas:
+            es_mat = int(p.get("concepto_id") or 1) == CONCEPTO_MATRICULA
+            t_per = p.get("tperiodo") or {}
+            jug = p.get("dim_jugador") or {}
+            if es_mat:
+                periodo = "Matrícula"
+            elif t_per:
+                periodo = f"{MESES[max(1, min(12, int(t_per.get('mes', 1)))) - 1]} {t_per.get('anio', '')}"
+            else:
+                periodo = ""
+            salida.append({
+                "id": p["id"],
+                "jugador_nombre": jug.get("nombre", "Desconocido"),
+                "jugador_rut": jug.get("rut", ""),
+                "concepto_nombre": "Matrícula" if es_mat else "Mensualidad",
+                "periodo": periodo,
+                "monto": p.get("monto", 0),
+                "metodo_pago": p.get("metodo_pago", ""),
+                "fecha_pago": str((p.get("tpago") or {}).get("fecha") or ""),
+            })
+        return salida
+    except Exception as e:
+        logger.error(f"Error al obtener pagos con fecha futura: {e}")
+        return []
+
+
 # =============================================================================
 # AUTENTICACIÓN SUPABASE (OAuth / Email)
 # =============================================================================
@@ -882,6 +1159,7 @@ def autenticar_usuario(email: str, password: str) -> Optional[dict]:
     o None si falla. NO muestra mensajes de error en UI — eso le corresponde al
     llamador (pages/login.py).
     """
+    st.session_state.pop("_login_cuenta_desactivada", None)
     try:
         res = get_supabase().auth.sign_in_with_password({"email": email, "password": password})
         if res.session:
@@ -904,7 +1182,11 @@ def autenticar_usuario(email: str, password: str) -> Optional[dict]:
                 logger.error(f"Usuario {email} autenticado en Supabase Auth pero sin registro en dim_usuario.")
                 return None
     except Exception as e:
-        # Credenciales incorrectas o error de red — log sin mostrar UI
+        # Credenciales incorrectas o error de red — log sin mostrar UI.
+        # Una cuenta desactivada (ban de Supabase Auth) se marca para que el
+        # login diga "cuenta desactivada" y no "contraseña incorrecta".
+        if "banned" in str(e).lower():
+            st.session_state["_login_cuenta_desactivada"] = True
         logger.warning(f"Intento de autenticación fallido para {email}: {type(e).__name__}")
     return None
 
@@ -914,6 +1196,17 @@ def _get_admin_client() -> Client:
     if not SUPABASE_SERVICE_KEY:
         st.error("Error crítico: SUPABASE_SERVICE_KEY no configurada. Las tareas de administración fallarán.")
     return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+
+def _esta_baneado(banned_until) -> bool:
+    """True si el usuario de Auth tiene un bloqueo (banned_until) aún vigente."""
+    if not banned_until:
+        return False
+    try:
+        dt = _parse_utc(banned_until if isinstance(banned_until, str) else str(banned_until))
+        return bool(dt and dt > datetime.now(timezone.utc))
+    except Exception:
+        return False
+
 
 @user_cached(ttl=60)
 def obtener_usuarios() -> list:
@@ -925,14 +1218,28 @@ def obtener_usuarios() -> list:
         # Obtener los correos desde auth.users (requiere admin_client)
         try:
             admin = _get_admin_client()
-            auth_users = admin.auth.admin.list_users()
-            email_map = {u.id: u.email for u in auth_users}
+            # La API de administración de Auth pagina (50 por defecto): sin
+            # recorrer todas las páginas, las cuentas más nuevas quedaban
+            # "Sin correo".
+            email_map = {}
+            ban_map = {}
+            pagina, por_pagina = 1, 200
+            while True:
+                lote = admin.auth.admin.list_users(page=pagina, per_page=por_pagina) or []
+                for u in lote:
+                    email_map[u.id] = u.email
+                    ban_map[u.id] = getattr(u, "banned_until", None)
+                if len(lote) < por_pagina:
+                    break
+                pagina += 1
             for u in usuarios:
                 u["correo"] = email_map.get(u["id"], "Sin correo")
+                u["desactivada"] = _esta_baneado(ban_map.get(u["id"]))
         except Exception as e_auth:
             logger.warning(f"No se pudieron cargar los correos: {e_auth}")
             for u in usuarios:
                 u["correo"] = "Desconocido"
+                u["desactivada"] = False
                 
         return usuarios
     except Exception as e:
@@ -998,29 +1305,229 @@ def actualizar_usuario(user_id: str, datos: dict) -> bool:
         st.error("No se pudo actualizar el usuario. Intenta de nuevo.")
         return False
 
+def _es_yo(user_id: str) -> bool:
+    """True si user_id es la cuenta con la que se inició sesión."""
+    return user_id == (st.session_state.get("user") or {}).get("id")
+
+
+def actualizar_cuenta(user_id: str, nombre: str, telefono: str, rol: str) -> bool:
+    """Edita nombre, teléfono y rol (Profesor/Administrador) de una cuenta.
+
+    Un administrador no puede quitarse el rol a sí mismo (se quedaría sin
+    acceso a esta pantalla). Al pasar de Administrador a Profesor se le deja
+    solo el permiso de asistencia; al pasar a Administrador se vacían los
+    permisos (un administrador ve todo).
+    """
+    try:
+        if rol not in ("Profesor", "Administrador"):
+            st.error("Rol no válido.", icon=":material/error:")
+            return False
+        if _es_yo(user_id) and rol != "Administrador":
+            st.error("No puedes quitarte a ti mismo el rol de Administrador.", icon=":material/error:")
+            return False
+
+        admin = _get_admin_client()
+        previo = admin.table("dim_usuario").select("rol, permisos").eq("id", user_id).limit(1).execute().data or []
+        cambios = {"nombre": nombre.strip(), "telefono": telefono.strip(), "rol": rol}
+        if previo and previo[0].get("rol") != rol:
+            cambios["permisos"] = [] if rol == "Administrador" else ["Control de Asistencia"]
+
+        res = admin.table("dim_usuario").update(cambios).eq("id", user_id).execute()
+        if not res.data:
+            st.error("No se pudo actualizar la cuenta.", icon=":material/error:")
+            return False
+        obtener_usuarios.clear()
+        return True
+    except Exception as e:
+        logger.error(f"Error al actualizar la cuenta {user_id}: {e}")
+        st.error("No se pudo actualizar la cuenta. Intenta de nuevo.")
+        return False
+
+
+def restablecer_clave_cuenta(user_id: str, nueva_clave: str) -> bool:
+    """Fuerza una nueva contraseña para una cuenta de profesor/administrador.
+
+    La contraseña se envía tal cual (sin strip): los espacios son válidos.
+    """
+    try:
+        _get_admin_client().auth.admin.update_user_by_id(user_id, {"password": nueva_clave})
+        return True
+    except Exception as e:
+        logger.error(f"Error al restablecer la clave de {user_id}: {e}")
+        st.error("No se pudo restablecer la contraseña. Intenta de nuevo.")
+        return False
+
+
+def cambiar_estado_cuenta(user_id: str, desactivar: bool) -> bool:
+    """Desactiva (bloquea el ingreso) o reactiva una cuenta, sin borrarla.
+
+    Alternativa a eliminar_usuario: conserva el historial. Se implementa con un
+    bloqueo de Auth (ban_duration): 876000 h ≈ 100 años equivale a "para
+    siempre"; "none" lo levanta. Nadie puede desactivarse a sí mismo.
+    """
+    try:
+        if desactivar and _es_yo(user_id):
+            st.error("No puedes desactivar tu propia cuenta.", icon=":material/error:")
+            return False
+        _get_admin_client().auth.admin.update_user_by_id(
+            user_id, {"ban_duration": "876000h" if desactivar else "none"}
+        )
+        obtener_usuarios.clear()
+        return True
+    except Exception as e:
+        logger.error(f"Error al cambiar el estado de la cuenta {user_id}: {e}")
+        st.error("No se pudo cambiar el estado de la cuenta. Intenta de nuevo.")
+        return False
+
+
 def eliminar_usuario(user_id: str) -> bool:
+    """Elimina una cuenta (auth.users -> dim_usuario en cascada).
+
+    Las referencias de autoría (quién revisó, emitió, editó o entregó algo) y
+    la categoría asignada quedan en NULL por las FK ON DELETE SET NULL de la
+    migración 20261221_04_fk_borrado_seguro.sql, así que el historial se
+    conserva. La única excepción es el historial de asistencia del propio
+    profesor (fact_asistencia_profesores, ON DELETE RESTRICT): si existe, no se
+    borra la cuenta para no perderlo.
+    """
     try:
         admin = _get_admin_client()
-        # Liberar referencias que bloquean el borrado (FK sin ON DELETE CASCADE):
-        # categorias asignadas, asistencias tomadas y auditoria de ediciones.
-        admin.table("dim_categoria").update({"profesor_id": None}).eq("profesor_id", user_id).execute()
-        admin.table("fact_asistencia").update({"profesor_id": None}).eq("profesor_id", user_id).execute()
-        admin.table("fact_asistencia").update({"actualizado_por": None}).eq("actualizado_por", user_id).execute()
-        admin.table("fact_pagos").update({"actualizado_por": None}).eq("actualizado_por", user_id).execute()
 
-        # Al eliminar de auth.users, el ON DELETE CASCADE elimina de dim_usuario
+        if user_id == (st.session_state.get("user") or {}).get("id"):
+            st.error("No puedes eliminar tu propia cuenta.", icon=":material/error:")
+            return False
+
+        try:
+            hist = (
+                admin.table("fact_asistencia_profesores")
+                .select("id", count="exact")
+                .eq("profesor_id", user_id)
+                .limit(1)
+                .execute()
+            )
+            n_hist = hist.count or 0
+        except Exception:
+            n_hist = 0  # Tabla aún no creada: no hay historial que proteger
+
+        if n_hist > 0:
+            st.error(
+                f"Esta cuenta tiene {n_hist} registro(s) de asistencia como profesor. "
+                "Eliminarla borraría ese historial, así que no se eliminó. "
+                "Si ya no trabaja en la academia, quítale sus permisos y sus categorías en su lugar.",
+                icon=":material/history:",
+            )
+            return False
+
+        # Respaldo por si la migración de FK aún no se aplicó: liberar a mano
+        # las referencias de autoría (lo mismo que hará ON DELETE SET NULL).
+        for tabla, columna in (
+            ("dim_categoria", "profesor_id"),
+            ("fact_asistencia", "profesor_id"),
+            ("fact_asistencia", "actualizado_por"),
+            ("fact_pagos", "actualizado_por"),
+            ("fact_comprobantes_pendientes", "revisado_por"),
+            ("fact_cargos", "creado_por"),
+            ("fact_entrega_uniforme", "usuario_id"),
+        ):
+            try:
+                admin.table(tabla).update({columna: None}).eq(columna, user_id).execute()
+            except Exception as e_ref:
+                logger.warning(f"No se pudo liberar {tabla}.{columna} de {user_id}: {e_ref}")
+
         admin.auth.admin.delete_user(user_id)
         return True
     except Exception as e:
-        logger.error(f"Error al eliminar usuario: {e}")
-        st.error(f"No se pudo eliminar el usuario: {e}")
+        logger.error(f"Error al eliminar usuario {user_id}: {e}")
+        st.error(
+            "No se pudo eliminar la cuenta. Es posible que tenga registros asociados "
+            "que la base de datos protege; intenta de nuevo o contacta al soporte técnico.",
+            icon=":material/error:",
+        )
         return False
+
+
+def _ids_solicitudes_de(admin: Client, apoderado_id: Optional[str],
+                        apoderado_rut: Optional[str]) -> list:
+    """Filas de solicitudes_inscripcion de una familia: por apoderado_id (las
+    aprobadas) y por el RUT original del apoderado (también las pendientes y
+    rechazadas, que no tienen apoderado_id). Devuelve [(id, jugadores)]."""
+    filas: dict = {}
+    if apoderado_id:
+        for r in (admin.table("solicitudes_inscripcion").select("id, jugadores")
+                  .eq("apoderado_id", apoderado_id).execute().data or []):
+            filas[r["id"]] = r.get("jugadores")
+    if apoderado_rut:
+        for r in (admin.table("solicitudes_inscripcion").select("id, jugadores")
+                  .eq("apoderado_rut", apoderado_rut).execute().data or []):
+            filas[r["id"]] = r.get("jugadores")
+    return list(filas.items())
+
+
+def _anonimizar_solicitudes_inscripcion(admin: Client, apoderado_id: Optional[str],
+                                        apoderado_rut: Optional[str]) -> None:
+    """Anonimiza TODAS las solicitudes de inscripción de una familia (Derecho al Olvido).
+
+    Esa tabla guarda copia de nombre, RUT, correo, teléfonos y comentarios del
+    apoderado, y los RUT y nombres de los hijos dentro de un jsonb, así que
+    anonimizar solo dim_* dejaba los datos personales en las solicitudes.
+    `jugadores` tiene un CHECK de array no vacío: se reemplaza por
+    [{"nombre": "Eliminado"}]. Una solicitud pendiente sin datos pasa a
+    Rechazada para que no quede esperando aprobación. Nunca lanza.
+    """
+    try:
+        ids = [i for i, _ in _ids_solicitudes_de(admin, apoderado_id, apoderado_rut)]
+        if not ids:
+            return
+        admin.table("solicitudes_inscripcion").update({
+            "apoderado_rut": f"BORRADO-{uuid.uuid4().hex[:8]}",
+            "apoderado_nombre": "Apoderado Eliminado",
+            "apoderado_correo": "eliminado@eliminado.invalid",
+            "apoderado_telefono": "Eliminado",
+            "telefono_emergencia": "Eliminado",
+            "jugadores": [{"nombre": "Eliminado"}],
+            "comentarios": None,
+            "motivo_rechazo": None,
+        }).in_("id", ids).execute()
+        admin.table("solicitudes_inscripcion").update({"estado": "Rechazada"}) \
+            .in_("id", ids).eq("estado", "Pendiente").execute()
+    except Exception as e:
+        logger.error(f"Error al anonimizar solicitudes de inscripción: {e}")
+
+
+def _anonimizar_jugador_en_solicitudes(admin: Client, jugador_rut: Optional[str],
+                                       apoderado_id: Optional[str],
+                                       apoderado_rut: Optional[str]) -> None:
+    """Borra los datos de UN alumno dentro del jsonb de las solicitudes de su
+    familia (el resto de la solicitud queda intacta). Nunca lanza."""
+    try:
+        if not jugador_rut:
+            return
+        rut_norm = normalizar_rut_simple(jugador_rut)
+        for sid, jugadores in _ids_solicitudes_de(admin, apoderado_id, apoderado_rut):
+            if not isinstance(jugadores, list):
+                continue
+            nuevos, tocado = [], False
+            for j in jugadores:
+                if isinstance(j, dict) and normalizar_rut_simple(j.get("rut", "")) == rut_norm:
+                    nuevos.append({"nombre": "Eliminado"})
+                    tocado = True
+                else:
+                    nuevos.append(j)
+            if tocado:
+                admin.table("solicitudes_inscripcion").update({"jugadores": nuevos}).eq("id", sid).execute()
+    except Exception as e:
+        logger.error(f"Error al anonimizar un jugador en las solicitudes: {e}")
 
 
 def destruir_datos_apoderado(apoderado_id: str) -> bool:
     """Aplica el Derecho al Olvido (Anonimización destructiva) para un apoderado."""
     try:
         admin = _get_admin_client()
+        # 0. El RUT original se lee ANTES de anonimizar: las solicitudes de
+        #    inscripción lo guardan en texto y es la única forma de ubicarlas.
+        res_rut = admin.table("dim_apoderado").select("rut").eq("id", apoderado_id).limit(1).execute()
+        rut_original = (res_rut.data[0].get("rut") if res_rut.data else None)
+
         # 1. Eliminar al usuario de auth.users si existe (esto borra dim_usuario en cascada)
         res_usr = admin.table("dim_usuario").select("id").eq("apoderado_id", apoderado_id).execute()
         for usr in (res_usr.data or []):
@@ -1046,7 +1553,6 @@ def destruir_datos_apoderado(apoderado_id: str) -> bool:
             destruir_datos_jugador(jug["id"])
 
         # 3. Anonimizar el registro en dim_apoderado
-        import uuid
         fake_rut = f"BORRADO-{uuid.uuid4().hex[:8]}"
         admin.table("dim_apoderado").update({
             "nombre": "Apoderado Eliminado",
@@ -1059,6 +1565,10 @@ def destruir_datos_apoderado(apoderado_id: str) -> bool:
             "usuario_id": None
         }).eq("id", apoderado_id).execute()
 
+        # 4. Anonimizar sus solicitudes de inscripción (guardan copia de sus datos
+        #    y los de sus hijos), ubicadas por apoderado_id y por el RUT original
+        _anonimizar_solicitudes_inscripcion(admin, apoderado_id, rut_original)
+
         return True
     except Exception as e:
         logger.error(f"Error al destruir datos de apoderado: {e}")
@@ -1068,7 +1578,17 @@ def destruir_datos_jugador(jugador_id: str) -> bool:
     """Aplica el Derecho al Olvido (Anonimización destructiva) para un jugador."""
     try:
         admin = _get_admin_client()
-        
+
+        # El RUT original del jugador y de su apoderado se leen ANTES de
+        # anonimizar: las solicitudes de inscripción los guardan en texto.
+        res_j = (
+            admin.table("dim_jugador").select("rut, apoderado_id, dim_apoderado(rut)")
+            .eq("id", jugador_id).limit(1).execute().data
+        ) or []
+        rut_jugador_original = res_j[0].get("rut") if res_j else None
+        apo_id_jugador = res_j[0].get("apoderado_id") if res_j else None
+        rut_apo_original = ((res_j[0].get("dim_apoderado") or {}).get("rut") if res_j else None)
+
         # Eliminar comprobantes pendientes asociados a este jugador
         res_comp = admin.table("fact_comprobantes_pendientes").select("imagen_path").eq("jugador_id", jugador_id).execute()
         paths_to_delete = [c["imagen_path"] for c in (res_comp.data or []) if c.get("imagen_path")]
@@ -1079,7 +1599,6 @@ def destruir_datos_jugador(jugador_id: str) -> bool:
                 pass
         admin.table("fact_comprobantes_pendientes").delete().eq("jugador_id", jugador_id).execute()
 
-        import uuid
         fake_rut = f"BORRADO-{uuid.uuid4().hex[:8]}"
         admin.table("dim_jugador").update({
             "nombre": "Jugador Eliminado",
@@ -1087,6 +1606,11 @@ def destruir_datos_jugador(jugador_id: str) -> bool:
             "fecha_nacimiento": None,
             "estado": "Inactivo"
         }).eq("id", jugador_id).execute()
+
+        # Sus datos también viven en el jsonb de las solicitudes de inscripción
+        _anonimizar_jugador_en_solicitudes(
+            admin, rut_jugador_original, apo_id_jugador, rut_apo_original
+        )
         return True
     except Exception as e:
         logger.error(f"Error al destruir datos de jugador: {e}")
@@ -1115,6 +1639,7 @@ def restablecer_contrasena_admin(apoderado_id: str, nueva_clave: str) -> bool:
 
 import re as _re
 import secrets as _secrets
+import hashlib as _hashlib
 import urllib.parse as _urllib_parse
 from datetime import timedelta, timezone
 
@@ -1130,6 +1655,12 @@ def _parse_utc(iso_str: Optional[str]) -> Optional[datetime]:
         return dt.astimezone(timezone.utc)
     except Exception:
         return None
+
+
+def _hash_token(token: str) -> str:
+    """SHA-256 del token de invitación. En la BD solo se guarda el hash: aunque un
+    Profesor pueda leer dim_apoderado, no obtiene un token utilizable."""
+    return _hashlib.sha256((token or "").strip().encode("utf-8")).hexdigest()
 
 
 def _apoderado_tiene_cuenta(admin_client: Client, apoderado_id: str, usuario_id_col: Optional[str] = None) -> bool:
@@ -1177,7 +1708,7 @@ def generar_token_registro(apoderado_id: str) -> Optional[str]:
         token = _secrets.token_urlsafe(32)
         expira = datetime.now(timezone.utc) + timedelta(days=7)
         res_upd = get_supabase().table("dim_apoderado").update({
-            "token_registro": token,
+            "token_registro": _hash_token(token),
             "token_expira": expira.isoformat(),
         }).eq("id", apoderado_id).execute()
         if not res_upd.data:
@@ -1261,7 +1792,7 @@ def validar_token_apoderado_detallado(token: str) -> dict:
         res = (
             admin.table("dim_apoderado")
             .select("*")
-            .eq("token_registro", token_limpio)
+            .eq("token_registro", _hash_token(token_limpio))
             .limit(1)
             .execute()
         )
@@ -1320,7 +1851,7 @@ def crear_cuenta_apoderado(
     try:
         q = admin_client.table("dim_apoderado").select("id, usuario_id, token_registro, token_expira").eq("id", apoderado_id)
         if token is not None:
-            q = q.eq("token_registro", token.strip())
+            q = q.eq("token_registro", _hash_token(token))
         res_chk = q.limit(1).execute()
         if not res_chk.data:
             return {
@@ -1439,11 +1970,12 @@ def crear_cuenta_apoderado(
 def obtener_apoderados_con_estado() -> list:
     """Retorna todos los apoderados con su estado de cuenta y jugadores activos."""
     try:
-        res = get_supabase().table("dim_apoderado").select(
-            "id, nombre, telefono, correo, rut, token_registro, token_expira, usuario_id, "
-            "dim_usuario(id), dim_jugador(nombre, estado)"
-        ).order("nombre").execute()
-        apoderados = res.data or []
+        apoderados = _fetch_all(
+            lambda: get_supabase().table("dim_apoderado").select(
+                "id, nombre, telefono, correo, rut, token_registro, token_expira, usuario_id, "
+                "dim_usuario(id), dim_jugador(nombre, estado)"
+            ).order("nombre").order("id")
+        )
         ahora = datetime.now(timezone.utc)
         for a in apoderados:
             tiene_usuario = bool(a.get("usuario_id")) or bool(a.get("dim_usuario"))
@@ -1471,15 +2003,31 @@ def obtener_jugadores_de_apoderado(apoderado_id: str) -> list:
     """Retorna los jugadores vinculados a un apoderado con info de categoría."""
     try:
         res = get_supabase().table("dim_jugador").select(
-            "id, nombre, rut, fecha_nacimiento, estado, dim_categoria(id, nombre, dim_usuario(nombre))"
+            "id, nombre, rut, fecha_nacimiento, estado, dim_categoria(id, nombre, profesor_id)"
         ).eq("apoderado_id", apoderado_id).eq("estado", "Activo").execute()
+        filas = res.data or []
+
+        # RLS no deja al apoderado leer dim_usuario (nombre, teléfono y permisos
+        # de los profesores). Solo se trae el NOMBRE del profesor de las
+        # categorías de SUS hijos, con el cliente de servicio.
+        prof_ids = sorted({
+            (j.get("dim_categoria") or {}).get("profesor_id")
+            for j in filas if (j.get("dim_categoria") or {}).get("profesor_id")
+        })
+        nombres_prof: dict = {}
+        if prof_ids:
+            try:
+                rows = _get_admin_client().table("dim_usuario").select("id, nombre").in_("id", prof_ids).execute().data or []
+                nombres_prof = {r["id"]: r.get("nombre") for r in rows}
+            except Exception as e_prof:
+                logger.warning(f"No se pudo obtener el nombre del profesor: {e_prof}")
+
         jugadores = []
-        for j in (res.data or []):
+        for j in filas:
             cat = j.pop("dim_categoria", None) or {}
-            prof = cat.pop("dim_usuario", None) or {}
             j["categoria_id"] = cat.get("id", "")
             j["categoria_nombre"] = cat.get("nombre", "Sin Categoría")
-            j["profesor_nombre"] = prof.get("nombre", "Sin Profesor")
+            j["profesor_nombre"] = nombres_prof.get(cat.get("profesor_id")) or "Sin Profesor"
             jugadores.append(j)
         return jugadores
     except Exception as e:
@@ -1492,14 +2040,15 @@ def obtener_asistencia_jugador_apoderado(jugador_id: str) -> list:
     """Retorna el historial de asistencia de un jugador para el portal del apoderado."""
     try:
         res = get_supabase().table("fact_asistencia").select(
-            "estado, dim_tiempo(fecha)"
+            "estado, observacion, dim_tiempo(fecha)"
         ).eq("jugador_id", jugador_id).order("fk_tiempo", desc=True).limit(60).execute()
         resultado = []
         for row in (res.data or []):
             t = row.get("dim_tiempo") or {}
             resultado.append({
                 "fecha": t.get("fecha", ""),
-                "estado": row.get("estado", "")
+                "estado": row.get("estado", ""),
+                "observacion": row.get("observacion") or "",
             })
         return resultado
     except Exception as e:
@@ -1524,13 +2073,21 @@ def obtener_pagos_apoderado(apoderado_id: str) -> list:
             t_pago = p.get("tpago") or {}
             t_per = p.get("tperiodo") or {}
             jug = p.get("dim_jugador") or {}
+            anio_per = t_per.get("anio", 0) if t_per else 0
+            # Matrícula: el año del periodo es la TEMPORADA pagada. Un pago legado
+            # (periodo 1900) cae al año en que se pagó.
+            if int(p.get("concepto_id") or 1) == 2 and int(anio_per or 0) < 2000:
+                try:
+                    anio_per = int(str(t_pago.get("fecha", ""))[:4])
+                except ValueError:
+                    anio_per = 0
             pagos.append({
                 "id": p["id"],
                 "jugador_nombre": jug.get("nombre", ""),
                 "jugador_id": p.get("jugador_id"),
                 "fecha_pago": t_pago.get("fecha", ""),
                 "mes_nombre": MESES[t_per.get("mes", 1) - 1] if t_per else "",
-                "anio": t_per.get("anio", 0),
+                "anio": anio_per,
                 "monto": p.get("monto", 0),
                 "metodo_pago": p.get("metodo_pago", ""),
                 "concepto_id": p.get("concepto_id", 1),
@@ -1581,19 +2138,38 @@ def subir_comprobante_imagen(archivo_bytes: bytes, nombre_archivo: str, apoderad
 
 def guardar_comprobante_pendiente(datos: dict) -> bool:
     """Inserta o actualiza un comprobante pendiente.
-    Si ya existe uno rechazado para el mismo apoderado/jugador/mes/año, lo reemplaza."""
+    Si ya existe uno rechazado para el mismo apoderado/jugador/concepto/mes/año,
+    lo reemplaza (y borra su imagen del Storage: no deben quedar huérfanas)."""
     try:
         # Usamos un cliente limpio (service_role) para saltar el RLS,
         # ya que el Apoderado no tiene permisos de DELETE en la política de base de datos.
         admin_client = _get_admin_client()
 
-        # Eliminar rechazados anteriores para permitir re-envío
-        admin_client.table("fact_comprobantes_pendientes").delete()\
-            .eq("apoderado_id", datos["apoderado_id"])\
-            .eq("jugador_id", datos["jugador_id"])\
-            .eq("mes", datos["mes"])\
-            .eq("anio", datos["anio"])\
-            .eq("estado", "rechazado").execute()
+        # Rechazados anteriores del MISMO cobro (concepto incluido: una matrícula
+        # rechazada no debe borrar el rechazo de una mensualidad del mismo mes).
+        def _filtro_rechazados(q):
+            return (
+                q.eq("apoderado_id", datos["apoderado_id"])
+                .eq("jugador_id", datos["jugador_id"])
+                .eq("mes", datos["mes"])
+                .eq("anio", datos["anio"])
+                .eq("concepto_id", datos.get("concepto_id", 1))
+                .eq("estado", "rechazado")
+            )
+
+        previos = _filtro_rechazados(
+            admin_client.table("fact_comprobantes_pendientes").select("imagen_path")
+        ).execute().data or []
+        paths = [p["imagen_path"] for p in previos if p.get("imagen_path")]
+        # No borrar la imagen recién subida si el apoderado reenvió la misma
+        paths = [p for p in paths if p != datos.get("imagen_path")]
+        if paths:
+            try:
+                admin_client.storage.from_("comprobantes").remove(paths)
+            except Exception as e_img:
+                logger.warning(f"No se pudieron borrar las imágenes de comprobantes rechazados: {e_img}")
+
+        _filtro_rechazados(admin_client.table("fact_comprobantes_pendientes").delete()).execute()
 
         get_supabase().table("fact_comprobantes_pendientes").insert(datos).execute()
         return True
@@ -1624,59 +2200,178 @@ def obtener_comprobantes_pendientes_admin() -> list:
         return []
 
 
-def aprobar_comprobante(comprobante_id: str, datos_pago: dict) -> bool:
-    """Aprueba un comprobante: crea el pago en fact_pagos y actualiza el estado."""
+def _normalizar_num_operacion(num_operacion) -> str:
+    """Sin espacios y en minúsculas. Debe coincidir con el índice único
+    uq_comprobante_num_operacion_aprobado (migración 20261221_05)."""
+    return _re.sub(r"\s", "", str(num_operacion or "")).lower()
+
+
+def mapa_num_operacion_aprobados() -> dict:
+    """{num_operacion normalizado: comprobante aprobado} para detectar
+    transferencias ya usadas. Una sola consulta para toda la bandeja."""
+    mapa: dict = {}
     try:
-        # 1. Guardar el pago real
-        ok = guardar_pago(datos_pago)
-        if not ok:
+        aprobados = _fetch_all(
+            lambda: _get_admin_client()
+            .table("fact_comprobantes_pendientes")
+            .select("id, num_operacion, mes, anio, concepto_id, dim_jugador(nombre)")
+            .eq("estado", "aprobado")
+            .not_.is_("num_operacion", "null")
+            .order("id")
+        )
+        for c in aprobados:
+            clave = _normalizar_num_operacion(c.get("num_operacion"))
+            if clave and clave not in mapa:
+                jug = c.pop("dim_jugador", None) or {}
+                c["jugador_nombre"] = jug.get("nombre", "")
+                mapa[clave] = c
+    except Exception as e:
+        logger.warning(f"No se pudo cargar los números de operación aprobados: {e}")
+    return mapa
+
+
+def buscar_num_operacion_aprobado(
+    num_operacion, excluir_id: Optional[str] = None, mapa: Optional[dict] = None
+) -> Optional[dict]:
+    """Devuelve otro comprobante YA APROBADO con el mismo número de operación,
+    o None. Sirve para no aceptar dos veces la misma transferencia."""
+    clave = _normalizar_num_operacion(num_operacion)
+    if not clave:
+        return None
+    if mapa is None:
+        mapa = mapa_num_operacion_aprobados()
+    previo = mapa.get(clave)
+    if previo and previo.get("id") != excluir_id:
+        return previo
+    return None
+
+
+def _marcar_comprobante(comprobante_id: str, cambios: dict, solo_si_pendiente: bool = True) -> bool:
+    """UPDATE condicional del comprobante. True si afectó exactamente una fila.
+
+    Con solo_si_pendiente=True actúa como "reclamo" atómico: si dos clics o
+    dos administradores llegan a la vez, solo uno encuentra estado='pendiente'.
+    """
+    q = _get_admin_client().table("fact_comprobantes_pendientes").update(cambios).eq("id", comprobante_id)
+    if solo_si_pendiente:
+        q = q.eq("estado", "pendiente")
+    res = q.execute()
+    return bool(res.data) and len(res.data) == 1
+
+
+def aprobar_comprobante(comprobante_id: str, datos_pago: dict) -> bool:
+    """Aprueba un comprobante y registra el pago, sin permitir dobles aprobaciones.
+
+    1. Bloquea si otro comprobante aprobado usa el mismo número de operación.
+    2. "Reclama" el comprobante con un UPDATE condicional (solo si sigue
+       pendiente). Si no afecta ninguna fila, otro proceso ya lo resolvió.
+    3. Registra el pago. Si falla, devuelve el comprobante a 'pendiente'.
+    """
+    user_id = st.session_state.user.get("id")
+    try:
+        actual = (
+            _get_admin_client()
+            .table("fact_comprobantes_pendientes")
+            .select("id, estado, num_operacion")
+            .eq("id", comprobante_id)
+            .limit(1)
+            .execute()
+            .data
+        ) or []
+        if not actual:
+            st.error("El comprobante ya no existe.", icon=":material/error:")
+            obtener_comprobantes_pendientes_admin.clear()
             return False
-        # 2. Marcar el comprobante como aprobado
-        user_id = st.session_state.user.get("id")
-        res = get_supabase().table("fact_comprobantes_pendientes").update({
-            "estado": "aprobado",
-            "revisado_por": user_id,
-            "revisado_en": datetime.utcnow().isoformat()
-        }).eq("id", comprobante_id).execute()
-        if not res.data:
-            _get_admin_client().table("fact_comprobantes_pendientes").update({
+        if actual[0].get("estado") != "pendiente":
+            st.warning(
+                f"Este comprobante ya fue {actual[0].get('estado')} por otro administrador. "
+                "No se registró ningún pago nuevo.",
+                icon=":material/info:",
+            )
+            obtener_comprobantes_pendientes_admin.clear()
+            return False
+
+        dup = buscar_num_operacion_aprobado(actual[0].get("num_operacion"), excluir_id=comprobante_id)
+        if dup:
+            st.error(
+                f"El número de operación **{actual[0].get('num_operacion')}** ya se aprobó en otro "
+                f"comprobante ({dup.get('jugador_nombre') or 'otro jugador'}, "
+                f"{dup.get('mes')}/{dup.get('anio')}). Revisa si es la misma transferencia "
+                "antes de aprobar; si es un error del apoderado, recházalo.",
+                icon=":material/content_copy:",
+            )
+            return False
+
+        # Reclamo atómico
+        try:
+            reclamado = _marcar_comprobante(comprobante_id, {
                 "estado": "aprobado",
                 "revisado_por": user_id,
-                "revisado_en": datetime.utcnow().isoformat()
-            }).eq("id", comprobante_id).execute()
-        # Limpiar caché
+                "revisado_en": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception as e_claim:
+            if "uq_comprobante_num_operacion_aprobado" in str(e_claim) or "duplicate key" in str(e_claim).lower():
+                st.error(
+                    "Ese número de operación acaba de ser aprobado en otro comprobante. "
+                    "No se registró el pago.",
+                    icon=":material/content_copy:",
+                )
+                return False
+            raise
+        if not reclamado:
+            st.warning(
+                "Este comprobante ya fue procesado (posible doble clic u otro administrador). "
+                "No se registró ningún pago nuevo.",
+                icon=":material/info:",
+            )
+            obtener_comprobantes_pendientes_admin.clear()
+            return False
+
+        # Registrar el pago; si falla, liberar el comprobante
+        if not guardar_pago(datos_pago):
+            try:
+                _marcar_comprobante(comprobante_id, {
+                    "estado": "pendiente",
+                    "revisado_por": None,
+                    "revisado_en": None,
+                }, solo_si_pendiente=False)
+            except Exception as e_rb:
+                logger.error(f"No se pudo revertir el comprobante {comprobante_id} a pendiente: {e_rb}")
+            return False
+
         obtener_comprobantes_pendientes_admin.clear()
+        obtener_comprobantes_apoderado.clear()   # el portal ve el cambio al instante
         obtener_pagos.clear()
         from backend.cobros import limpiar_cache_cobros
         limpiar_cache_cobros()
         return True
     except Exception as e:
-        logger.error(f"Error al aprobar comprobante: {e}")
+        logger.error(f"Error al aprobar comprobante {comprobante_id}: {e}")
         st.error("No se pudo aprobar el comprobante. Intenta de nuevo.")
         return False
 
 
 def rechazar_comprobante(comprobante_id: str, motivo: str) -> bool:
-    """Rechaza un comprobante de pago."""
+    """Rechaza un comprobante, solo si sigue pendiente."""
     try:
         user_id = st.session_state.user.get("id")
-        res = get_supabase().table("fact_comprobantes_pendientes").update({
+        ok = _marcar_comprobante(comprobante_id, {
             "estado": "rechazado",
             "motivo_rechazo": motivo,
             "revisado_por": user_id,
-            "revisado_en": datetime.utcnow().isoformat()
-        }).eq("id", comprobante_id).execute()
-        if not res.data:
-            _get_admin_client().table("fact_comprobantes_pendientes").update({
-                "estado": "rechazado",
-                "motivo_rechazo": motivo,
-                "revisado_por": user_id,
-                "revisado_en": datetime.utcnow().isoformat()
-            }).eq("id", comprobante_id).execute()
+            "revisado_en": datetime.now(timezone.utc).isoformat(),
+        })
         obtener_comprobantes_pendientes_admin.clear()
+        obtener_comprobantes_apoderado.clear()
+        if not ok:
+            st.warning(
+                "Este comprobante ya había sido procesado; no se modificó.",
+                icon=":material/info:",
+            )
+            return False
         return True
     except Exception as e:
-        logger.error(f"Error al rechazar comprobante: {e}")
+        logger.error(f"Error al rechazar comprobante {comprobante_id}: {e}")
         st.error("No se pudo rechazar el comprobante. Intenta de nuevo.")
         return False
 

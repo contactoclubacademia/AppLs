@@ -13,6 +13,8 @@ import io
 from datetime import date, datetime
 from html import escape as html_escape
 
+import base64
+
 import streamlit as st
 
 from backend.database import (
@@ -24,10 +26,10 @@ from backend.database import (
     obtener_horarios_categoria
 )
 from backend.cobros import (CONCEPTO_MATRICULA, CONCEPTO_MENSUALIDAD,
-                            PERIODO_NO_APLICA, matricula_pagada,
+                            anio_de_periodo,
                             obtener_cargos_jugador, obtener_entregas_uniforme,
-                            periodo_de)
-from backend.utils import MESES, clp
+                            periodo_de, periodo_matricula)
+from backend.utils import MESES, clp, fecha_hora_chile, hoy_chile
 
 
 _DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
@@ -331,11 +333,18 @@ def render_portal_apoderado() -> None:
         st.error("Tu cuenta no está vinculada a un perfil de apoderado. Contacta al administrador.")
         return
 
-    # Mensajes de éxito/error de operaciones anteriores
-    if "msg_portal_ok" in st.session_state:
-        st.success(st.session_state.pop("msg_portal_ok"), icon=":material/check_circle:")
-    if "msg_portal_err" in st.session_state:
-        st.error(st.session_state.pop("msg_portal_err"), icon=":material/error:")
+    # Mensajes de éxito/error de operaciones anteriores.
+    # Contenedor SIEMPRE presente: si el mensaje se dibujara solo a veces, las
+    # pestañas de abajo cambiarían de posición entre recargas y, como tienen key,
+    # el navegador dejaba copias viejas apiladas (pestañas duplicadas).
+    with st.container():
+        if "msg_portal_ok" in st.session_state:
+            _msg_ok = st.session_state.pop("msg_portal_ok")
+            st.success(_msg_ok, icon=":material/check_circle:")
+            # El formulario está abajo: el aviso flotante se ve sin hacer scroll
+            st.toast(_msg_ok, icon=":material/check_circle:")
+        if "msg_portal_err" in st.session_state:
+            st.error(st.session_state.pop("msg_portal_err"), icon=":material/error:")
 
     st.markdown(_PORTAL_CSS, unsafe_allow_html=True)
     st.title(":material/shield_person: Portal del Apoderado")
@@ -362,7 +371,7 @@ def render_portal_apoderado() -> None:
         ":material/payments: Mis Pagos",
         ":material/calendar_month: Asistencia",
         ":material/sports_soccer: Mi Categoría",
-    ])
+    ], key="tabs_portal", on_change="rerun")
 
     # =========================================================================
     # TAB 1: MIS PAGOS
@@ -406,11 +415,13 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
     comp_jug  = [c for c in comprobantes if c["jugador_id"] == jugador["id"]]
 
     # Vista del año actual
-    anio_actual = date.today().year
-    mes_actual  = date.today().month
+    anio_actual = hoy_chile().year
+    mes_actual  = hoy_chile().month
 
-    pendiente_set = {(_mes_nombre(c["mes"]), c["anio"]) for c in comp_jug if c["estado"] == "pendiente"}
-    rechazado_map = {(_mes_nombre(c["mes"]), c["anio"]): c for c in comp_jug if c["estado"] == "rechazado"}
+    # Solo los comprobantes de mensualidad marcan un mes: el de matrícula no es de ningún mes
+    comp_mens = [c for c in comp_jug if c.get("concepto_id", CONCEPTO_MENSUALIDAD) == CONCEPTO_MENSUALIDAD]
+    pendiente_set = {(_mes_nombre(c["mes"]), c["anio"]) for c in comp_mens if c["estado"] == "pendiente"}
+    rechazado_map = {(_mes_nombre(c["mes"]), c["anio"]): c for c in comp_mens if c["estado"] == "rechazado"}
 
     # Los cargos del jugador traen su propio monto congelado y su estado ya
     # calculado por la base. Antes aqui habia un 30000 escrito a mano que podia
@@ -418,11 +429,41 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
     cargos = obtener_cargos_jugador(jugador["id"])
     cargos_por_periodo = {c["fk_tiempo_periodo"]: c for c in cargos
                           if c["concepto_id"] == CONCEPTO_MENSUALIDAD}
-    cargo_matricula = next((c for c in cargos
-                            if c["concepto_id"] == CONCEPTO_MATRICULA), None)
+    # La matrícula es un cobro único por jugador
+    # (solo la del periodo "No aplica": si quedara un cargo de matrícula con
+    # otro periodo, p. ej. de la antigua matrícula por temporada, no se toma)
+    cargo_matricula = next((c for c in cargos if c["concepto_id"] == CONCEPTO_MATRICULA
+                            and c["fk_tiempo_periodo"] == periodo_matricula()), None)
 
     # ---------- Matricula y uniforme ----------
     _render_matricula_uniforme(jugador, cargo_matricula)
+
+    # ---------- Deuda de periodos anteriores ----------
+    # Saldos pendientes de mensualidades de años previos: el cuadro del año
+    # actual no los muestra y quedarían invisibles para la familia. La matrícula
+    # se muestra aparte, en su propia tarjeta.
+    deuda_previa = sorted(
+        (c for c in cargos
+         if c["concepto_id"] == CONCEPTO_MENSUALIDAD
+         and float(c.get("saldo") or 0) > 0 and anio_de_periodo(c["fk_tiempo_periodo"]) < anio_actual),
+        key=lambda c: c["fk_tiempo_periodo"],
+    )
+    if deuda_previa:
+        total_previo = sum(float(c["saldo"]) for c in deuda_previa)
+        with st.container(border=True):
+            st.markdown("#### Deuda de periodos anteriores")
+            st.error(
+                f"Tienes **${clp(total_previo)}** pendientes de años anteriores. "
+                "Para regularizarlos, sube el comprobante más abajo o contacta a la administración.",
+                icon=":material/error:",
+            )
+            for c in deuda_previa:
+                per = c["fk_tiempo_periodo"]
+                etiqueta_prev = f"{_mes_nombre(int(str(per)[4:6]))} {anio_de_periodo(per)}"
+                st.markdown(
+                    f"- **{etiqueta_prev}** — saldo ${clp(float(c['saldo']))} "
+                    f"(de ${clp(float(c['monto']))})"
+                )
 
     with st.container(border=True):
         st.markdown("#### Estado de pagos — año actual")
@@ -484,11 +525,7 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
     _render_form_comprobante(apoderado_id, jugador, cargo_matricula=cargo_matricula)
 
     # ---------- Comprobantes enviados e historial de pagos ----------
-    # La matricula usa el periodo "No aplica" (año 1900), asi que para agrupar y
-    # etiquetar un pago de matricula se usa el año real del pago, no el periodo.
     def _anio_pago(p):
-        if p.get("concepto_id") == CONCEPTO_MATRICULA:
-            return int((str(p.get("fecha_pago") or "")[:4]) or 0)
         return p.get("anio", 0)
 
     def _etiqueta_pago(p):
@@ -525,9 +562,10 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
         for c in comp_ver:
             etiqueta = ("Matrícula" if c.get("concepto_id") == CONCEPTO_MATRICULA
                         else f"{_mes_nombre(c['mes'])} {c['anio']}")
+            monto_comp_txt = f"${clp(c['monto_extraido'])}" if c.get("monto_extraido") else "$?"
             with st.expander(
                 f"{etiqueta} — "
-                f"${c.get('monto_extraido') or '?'} — "
+                f"{monto_comp_txt} — "
                 f"{c.get('estado', '').capitalize()}",
                 expanded=False
             ):
@@ -536,7 +574,7 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
                 col1.markdown(f"**Banco:** {c.get('banco_extraido') or '—'}")
                 col1.markdown(f"**N° operación:** {c.get('num_operacion') or '—'}")
                 col2.markdown(f"**Fecha comprobante:** {c.get('fecha_extraido') or '—'}")
-                col2.markdown(f"**Enviado el:** {str(c.get('creado_en', ''))[:10]}")
+                col2.markdown(f"**Enviado el:** {fecha_hora_chile(c.get('creado_en'))}")
                 if c.get("motivo_rechazo"):
                     st.error(f"Motivo de rechazo: {c['motivo_rechazo']}")
                 if c.get("imagen_url"):
@@ -560,7 +598,7 @@ def _render_tab_pagos(apoderado_id: str, jugador: dict) -> None:
 
 
 def _render_matricula_uniforme(jugador: dict, cargo_matricula) -> None:
-    """Tarjeta con el estado de la matrícula y del uniforme.
+    """Tarjeta con el estado de la matrícula (pago único) y del uniforme.
 
     El derecho al uniforme no se guarda en ninguna parte: se deriva de tener
     la matrícula saldada, así no puede contradecir a lo que ve la academia.
@@ -575,12 +613,16 @@ def _render_matricula_uniforme(jugador: dict, cargo_matricula) -> None:
         with c1:
             if cargo_matricula is None:
                 st.markdown("**Matrícula**")
-                st.caption("Sin matrícula registrada. Consulta con la academia.")
+                st.caption("Aún no se registra la matrícula de este alumno. Consulta con la academia.")
             elif cargo_matricula["estado"] == "pagado":
-                st.success(
-                    f"**Matrícula pagada** — ${clp(float(cargo_matricula['monto']))}",
-                    icon=":material/check_circle:",
-                )
+                if cargo_matricula.get("saldado_fuera_sistema"):
+                    st.success("**Matrícula pagada** (antes de usar el sistema)",
+                               icon=":material/check_circle:")
+                else:
+                    st.success(
+                        f"**Matrícula pagada** — ${clp(float(cargo_matricula['monto']))}",
+                        icon=":material/check_circle:",
+                    )
             elif cargo_matricula["estado"] == "parcial":
                 st.warning(
                     f"**Matrícula con abono** — ${clp(float(cargo_matricula['pagado']))} "
@@ -614,19 +656,41 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict, cargo_matricula=N
     with st.container(border=True):
         st.subheader(":material/upload_file: Subir comprobante de pago")
 
-        anio_actual = date.today().year
-        mes_actual  = date.today().month
+        anio_actual = hoy_chile().year
+        mes_actual  = hoy_chile().month
 
         # Hacemos el uploader principal al inicio y que ocupe todo el ancho
         st.markdown("#### Paso 1: Sube la foto del comprobante")
         st.write("Sube una foto clara del comprobante. El sistema intentará leer los datos automáticamente.")
         
+        # El tipo y el tamaño se validan aquí (no en el widget) para dar el
+        # mensaje en español: los del widget salen en inglés. La versión en la
+        # key vacía el cargador después de un envío exitoso.
+        _ver_up = st.session_state.get("comp_uploader_ver", 0)
         archivo = st.file_uploader(
             "Foto del comprobante (JPG, PNG, WEBP) *",
-            type=["jpg", "jpeg", "png", "webp"],
-            key="comp_archivo",
+            type=["jpg", "jpeg", "png", "webp", "pdf", "heic", "heif"],
+            key=f"comp_archivo_{_ver_up}",
+            max_upload_size=25,
             label_visibility="collapsed"
         )
+        if archivo:
+            _ext = archivo.name.rsplit(".", 1)[-1].lower() if "." in archivo.name else ""
+            if _ext not in ("jpg", "jpeg", "png", "webp"):
+                st.error(
+                    "Solo se aceptan fotos o capturas de pantalla (JPG, PNG o WEBP). "
+                    "Si tienes el comprobante en PDF o en formato HEIC del iPhone, "
+                    "toma una captura de pantalla y súbela.",
+                    icon=":material/error:",
+                )
+                return
+            if archivo.size > 5 * 1024 * 1024:
+                st.error(
+                    f"La imagen pesa {archivo.size / 1024 / 1024:.1f} MB y el máximo es 5 MB. "
+                    "Sube una captura de pantalla o una foto con menor resolución.",
+                    icon=":material/error:",
+                )
+                return
 
         if not archivo:
             # Limpiar el estado si no hay archivo
@@ -639,24 +703,31 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict, cargo_matricula=N
                 st.session_state.pop("comp_num_op", None)
                 st.rerun()
             
-            # Opción para rellenar manualmente si hay error al subir
-            st.write("")
-            ingresar_manual = st.checkbox("¿Tienes problemas al subir la foto? Rellenar datos manualmente")
-            if not ingresar_manual:
-                return
-        else:
-            ingresar_manual = False
+            # La imagen es obligatoria: sin ella el administrador no puede verificar el pago
+            st.caption(
+                "La foto del comprobante es obligatoria. Si tienes problemas para subirla, "
+                "contacta a la administración."
+            )
+            return
 
         st.markdown("---")
         st.markdown("#### Paso 2: Revisa y completa los datos")
 
         if archivo:
-            img_bytes = archivo.read()
+            img_bytes = archivo.getvalue()  # read() queda vacio tras un rerun
             
             # Mostrar la imagen más pequeña centrada en una columna
             col_img, _ = st.columns([1, 2])
             with col_img:
-                st.image(img_bytes, caption="Vista previa del comprobante", width=250)
+                # Incrustada en la pagina: st.image la sirve desde /media, que con
+                # la version actual de Starlette responde error 500 en imagenes
+                _mime = "jpeg" if _ext in ("jpg", "jpeg") else _ext
+                _b64 = base64.b64encode(img_bytes).decode()
+                st.markdown(
+                    f'<img src="data:image/{_mime};base64,{_b64}" width="250" alt="Comprobante">',
+                    unsafe_allow_html=True,
+                )
+                st.caption("Vista previa del comprobante")
 
             if st.session_state.get("last_archivo_id") != archivo.file_id:
                 with st.spinner("Leyendo datos del comprobante..."):
@@ -731,12 +802,12 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict, cargo_matricula=N
         btn_enviar = st.button(
             ":material/send: Enviar comprobante al administrador",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             key="btn_enviar_comp"
         )
 
         if btn_enviar:
-            if not archivo and not ingresar_manual:
+            if not archivo:
                 st.error("Debes subir la foto del comprobante.", icon=":material/error:")
             elif not monto_inp.strip():
                 st.error("Ingresa el monto del comprobante.", icon=":material/error:")
@@ -759,11 +830,17 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict, cargo_matricula=N
                             continue
 
                 # Subir imagen
-                img_url, img_path = None, None
-                if archivo:
-                    # Usamos getvalue() en lugar de read() por si ya se leyó
-                    from backend.database import subir_comprobante_imagen
-                    img_url, img_path = subir_comprobante_imagen(archivo.getvalue(), archivo.name, apoderado_id)
+                # Usamos getvalue() en lugar de read() por si ya se leyó
+                from backend.database import subir_comprobante_imagen
+                img_url, img_path = subir_comprobante_imagen(archivo.getvalue(), archivo.name, apoderado_id)
+
+                if not img_path:
+                    # Sin imagen guardada el administrador no puede verificar el pago
+                    st.error(
+                        "No se pudo subir la foto del comprobante. Intenta nuevamente.",
+                        icon=":material/error:",
+                    )
+                    return
 
                 datos = {
                     "apoderado_id":  apoderado_id,
@@ -784,9 +861,13 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict, cargo_matricula=N
                     obtener_comprobantes_apoderado.clear()
                     from backend.notificaciones import notificar_comprobante_pendiente
                     apo_nombre = st.session_state.get("user", {}).get("nombre", "Apoderado")
-                    notificar_comprobante_pendiente(apo_nombre, jugador.get("nombre", ""), f"{mes_sel} {int(anio_sel)}")
+                    _etq_comp = (
+                        "Matrícula" if concepto_comp == CONCEPTO_MATRICULA
+                        else f"{mes_sel} {int(anio_sel)}"
+                    )
+                    notificar_comprobante_pendiente(apo_nombre, jugador.get("nombre", ""), _etq_comp)
                     st.session_state["msg_portal_ok"] = (
-                        f"Comprobante de {mes_sel} {int(anio_sel)} enviado correctamente. "
+                        f"Comprobante de {_etq_comp} enviado correctamente. "
                         "El administrador lo revisará pronto."
                     )
                     st.session_state.pop("comp_monto", None)
@@ -795,6 +876,7 @@ def _render_form_comprobante(apoderado_id: str, jugador: dict, cargo_matricula=N
                     st.session_state.pop("comp_num_op", None)
                     st.session_state.pop("last_archivo_id", None)
                     st.session_state.pop("ocr_exitoso", None)
+                    st.session_state["comp_uploader_ver"] = _ver_up + 1
                     st.rerun()
                 else:
                     st.error(
@@ -824,7 +906,7 @@ def _render_tab_asistencia(jugador: dict) -> None:
     c1, c2, c3 = st.columns(3)
     c1.metric("Total clases", total)
     c2.metric("Presentes", presentes)
-    c3.metric("% Asistencia", f"{pct:.1f}%")
+    c3.metric("Asistencia", f"{pct:.0f}%")
 
     st.progress(pct / 100)
 
@@ -834,8 +916,14 @@ def _render_tab_asistencia(jugador: dict) -> None:
     df["estado_icon"] = df["estado"].map(
         {"Presente": "Presente", "Ausente": "Ausente", "Justificado": "Justificado"}
     ).fillna(df["estado"])
-    df = df.rename(columns={"fecha": "Fecha", "estado_icon": "Estado"})[["Fecha", "Estado"]]
-    st.dataframe(df, hide_index=True, use_container_width=True)
+    df["fecha"] = pd.to_datetime(df["fecha"], errors="coerce").dt.strftime("%d/%m/%Y").fillna(df["fecha"])
+    if "observacion" not in df.columns:
+        df["observacion"] = ""
+    df = df.rename(columns={"fecha": "Fecha", "estado_icon": "Estado", "observacion": "Observación"})
+    st.dataframe(
+        df[["Fecha", "Estado", "Observación"]], hide_index=True, width="stretch",
+        column_config={"Observación": st.column_config.TextColumn(width="large")},
+    )
 
 
 # ---------------------------------------------------------------------------
