@@ -5,8 +5,10 @@
 *.pem
 *.key
 
-# ── Base de datos Supabase (esquema y migraciones locales) ──────────
-supabase/
+# ── Supabase: las migraciones SÍ se versionan; solo se ignora lo local ──
+supabase/.temp/
+supabase/.branches/
+supabase/.env
 
 # ── Entornos virtuales ──────────────────────────────────────────────
 .venv/
